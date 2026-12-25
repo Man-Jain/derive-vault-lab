@@ -1,0 +1,875 @@
+import type {
+  BacktestConfig,
+  BacktestResult,
+  CycleRecord,
+  DailyEquityPoint,
+  DailyRatePoint,
+  MarketHistoryBundle,
+} from "../types";
+import {
+  blackScholes,
+  roundStrike,
+  strikeFromTargetDelta,
+} from "./black-scholes";
+import { findDeriveReplayMatch } from "./replay";
+import { scoreViability } from "./viability";
+
+function dateDiffDays(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400000);
+}
+
+function buildRateLookup(series: DailyRatePoint[], fallbackSupply: number, fallbackBorrow: number) {
+  const map = new Map<string, DailyRatePoint>();
+  for (const r of series) map.set(r.date, r);
+  const sortedDates = series.map((r) => r.date);
+
+  return (date: string): { supplyApy: number; borrowApy: number } => {
+    const exact = map.get(date);
+    if (exact) return { supplyApy: exact.supplyApy, borrowApy: exact.borrowApy };
+    if (sortedDates.length === 0) {
+      return { supplyApy: fallbackSupply, borrowApy: fallbackBorrow };
+    }
+    // Nearest prior date (or earliest if date predates series)
+    let lo = 0;
+    let hi = sortedDates.length - 1;
+    let ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (sortedDates[mid] <= date) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    const found = map.get(sortedDates[ans])!;
+    return { supplyApy: found.supplyApy, borrowApy: found.borrowApy };
+  };
+}
+
+function computeRollingSma(closes: number[], idx: number, window: number): number {
+  const start = Math.max(0, idx - window + 1);
+  let sum = 0;
+  let count = 0;
+  for (let i = start; i <= idx; i++) {
+    sum += closes[i];
+    count++;
+  }
+  return count > 0 ? sum / count : closes[idx];
+}
+
+function computeRealizedVol(closes: number[], idx: number, window: number): number {
+  const start = Math.max(1, idx - window + 1);
+  const rets: number[] = [];
+  for (let i = start; i <= idx; i++) {
+    if (closes[i - 1] > 0 && closes[i] > 0) {
+      rets.push(Math.log(closes[i] / closes[i - 1]));
+    }
+  }
+  if (rets.length < 3) return 0.5;
+  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const variance = rets.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, rets.length - 1);
+  return Math.sqrt(variance * 365);
+}
+
+function formatMoney(n: number): string {
+  const sign = n < 0 ? "-" : "";
+  return `${sign}$${Math.abs(n).toLocaleString("en-US", {
+    maximumFractionDigits: 2,
+    minimumFractionDigits: 0,
+  })}`;
+}
+
+export function runBacktest(
+  bundle: MarketHistoryBundle,
+  collateralRates: DailyRatePoint[],
+  config: BacktestConfig
+): BacktestResult {
+  const allCandles = bundle.spotCandles;
+  if (allCandles.length < 2) {
+    throw new Error(`Not enough spot price history for ${bundle.currency}`);
+  }
+
+  // Clamp requested date range to available spot candles
+  const firstAvail = allCandles[0].date;
+  const lastAvail = allCandles[allCandles.length - 1].date;
+  const startDate = config.startDate < firstAvail ? firstAvail : config.startDate;
+  const endDate = config.endDate > lastAvail ? lastAvail : config.endDate;
+
+  const startIdx = allCandles.findIndex((c) => c.date >= startDate);
+  let endIdx = allCandles.length - 1;
+  for (let i = allCandles.length - 1; i >= 0; i--) {
+    if (allCandles[i].date <= endDate) {
+      endIdx = i;
+      break;
+    }
+  }
+  if (startIdx === -1 || endIdx <= startIdx) {
+    throw new Error(`Selected date range (${startDate} to ${endDate}) has fewer than 2 trading days.`);
+  }
+
+  const closes = allCandles.map((c) => c.close);
+  const ivMap = new Map(bundle.ivSeries.map((p) => [p.date, p.iv]));
+  const settlementsByDate = new Map(bundle.settlements.map((s) => [s.date, s]));
+
+  // Rate lookups
+  const defaultCollateralApy =
+    config.collateralPoolId === "none"
+      ? 0
+      : config.collateralPoolId === "custom"
+      ? config.customCollateralAprPct / 100
+      : collateralRates.length > 0
+      ? collateralRates[collateralRates.length - 1].supplyApy
+      : config.customCollateralAprPct / 100;
+
+  const getCollateralRate =
+    config.collateralPoolId === "none"
+      ? () => ({ supplyApy: 0, borrowApy: 0 })
+      : config.collateralPoolId === "custom"
+      ? () => ({ supplyApy: config.customCollateralAprPct / 100, borrowApy: 0 })
+      : buildRateLookup(collateralRates, defaultCollateralApy, 0);
+
+  const getDeriveBorrowRate = buildRateLookup(
+    bundle.deriveBorrowRates,
+    bundle.live.usdcPoolSupplyApy,
+    bundle.live.usdcPoolBorrowApy
+  );
+
+  // Portfolio state
+  const startSpot = allCandles[startIdx].close;
+  const startCapital = Math.max(100, config.initialCapitalUsd);
+  const startCoins = startCapital / startSpot;
+
+  let workingEquityUsd = startCapital;
+  let distributedCashUsd = 0;
+  let workingCoins = startCoins;
+  let wheelHolding: "USDC" | "COIN" = "USDC";
+
+  // Benchmarks
+  let stableBenchmarkUsd = startCapital;
+  const hodlCoins = startCoins;
+
+  const cycles: CycleRecord[] = [];
+  const dailySeries: DailyEquityPoint[] = [];
+
+  let peakStrategyUsd = startCapital;
+  let peakHodlUsd = startCapital;
+  let maxDrawdownPct = 0;
+  let hodlMaxDrawdownPct = 0;
+  let globalPeakLtvPct = 0;
+  let liquidationCount = 0;
+  let negativeCarryDays = 0;
+  let totalSimulatedDays = 0;
+
+  // Attribution accumulators
+  let grossOptionPremiumsUsd = 0;
+  let protectivePutCostUsdTotal = 0;
+  let collateralYieldUsdTotal = 0;
+  let assignmentLossesUsdTotal = 0;
+  let borrowInterestUsdTotal = 0;
+  let slippageAndExchangeFeesUsdTotal = 0;
+  let platformFeesTotalUsd = 0;
+
+  let curIdx = startIdx;
+  let cycleNum = 0;
+
+  // Push Day 0 point
+  dailySeries.push({
+    date: allCandles[startIdx].date,
+    strategyUsd: startCapital,
+    strategyCoins: startCoins,
+    hodlUsd: startCapital,
+    stableUsd: startCapital,
+    drawdownPct: 0,
+    hodlDrawdownPct: 0,
+    spot: startSpot,
+    ivPct: Number(((ivMap.get(allCandles[startIdx].date) ?? bundle.live.atmIv) * 100).toFixed(2)),
+    collateralApyPct: Number((getCollateralRate(allCandles[startIdx].date).supplyApy * 100).toFixed(2)),
+    borrowApyPct: Number((getDeriveBorrowRate(allCandles[startIdx].date).borrowApy * 100).toFixed(2)),
+  });
+
+  while (curIdx < endIdx) {
+    const openCandle = allCandles[curIdx];
+    const openDate = openCandle.date;
+    const spotOpen = openCandle.close;
+    const baseIv = ivMap.get(openDate) ?? bundle.live.atmIv;
+
+    // Determine target expiry index
+    let targetExpIdx = Math.min(endIdx, curIdx + Math.max(1, config.tenorDays));
+    const targetTenorDays = Math.max(1, dateDiffDays(openDate, allCandles[targetExpIdx].date));
+
+    // Decide which option leg this cycle trades
+    const isCoinHolding =
+      config.strategy === "covered_call" ||
+      config.strategy === "collar" ||
+      (config.strategy === "wheel" && wheelHolding === "COIN");
+    const optionType: "C" | "P" = isCoinHolding ? "C" : "P";
+
+    // Evaluate Active Regime Filters (strictly causal: uses data <= curIdx)
+    let skipReason: string | undefined;
+    if (config.enableMinIvFilter && baseIv * 100 < config.minIvPct) {
+      skipReason = `IV ${(baseIv * 100).toFixed(1)}% below min floor ${config.minIvPct}%`;
+    }
+
+    if (!skipReason && config.enableMomentumFilter && curIdx >= 5) {
+      const sma = computeRollingSma(closes, curIdx, config.momentumMaDays);
+      const devPct = ((spotOpen - sma) / sma) * 100;
+      if (optionType === "C" && devPct > config.momentumThresholdPct) {
+        skipReason = `Bull breakout guard: spot +${devPct.toFixed(1)}% above ${config.momentumMaDays}D MA`;
+      } else if (optionType === "P" && devPct < -config.momentumThresholdPct) {
+        skipReason = `Crash guard: spot ${devPct.toFixed(1)}% below ${config.momentumMaDays}D MA`;
+      }
+    }
+
+    // Vol-adaptive strike shift
+    let effDelta = config.targetDelta;
+    let effOtmPct = config.otmPct;
+    if (config.enableVolAdaptiveStrike && curIdx >= 10) {
+      const rv7 = computeRealizedVol(closes, curIdx, 7);
+      const rv30 = computeRealizedVol(closes, curIdx, 30);
+      if (rv30 > 0 && rv7 / rv30 > config.volAdaptiveMultiplier) {
+        effDelta = Math.max(0.05, effDelta - 0.05);
+        effOtmPct = effOtmPct + 4;
+      }
+    }
+
+    // Compute target strike
+    const tauTarget = targetTenorDays / 365;
+    let targetStrike =
+      config.strikeMode === "delta"
+        ? strikeFromTargetDelta(spotOpen, tauTarget, 0, baseIv, effDelta, optionType)
+        : optionType === "C"
+        ? spotOpen * (1 + effOtmPct / 100)
+        : spotOpen * (1 - effOtmPct / 100);
+
+    if (config.roundStrikes) {
+      targetStrike = roundStrike(targetStrike, bundle.live.strikeStep);
+    }
+
+    // Attempt Derive REAL Replay match if mode allows it
+    let replayMatch =
+      !skipReason && config.pricingMode !== "calibrated_iv"
+        ? findDeriveReplayMatch({
+            openDate,
+            targetTenorDays,
+            targetStrike,
+            spotOpen,
+            optionType,
+            trades: bundle.deriveTrades,
+            settlementsByDate,
+          })
+        : null;
+
+    // If user selected strictly `derive_real` and no match exists on this date, skip cycle
+    if (!skipReason && config.pricingMode === "derive_real" && !replayMatch) {
+      skipReason = "No real Derive trade + settlement matched this roll date/strike";
+    }
+
+    // Align expiry index with real Derive settlement expiry when replaying real trades
+    if (replayMatch) {
+      const matchedIdx = allCandles.findIndex((c) => c.date >= replayMatch!.expiryDate);
+      if (matchedIdx > curIdx && matchedIdx <= endIdx) {
+        targetExpIdx = matchedIdx;
+      } else {
+        // Real expiry falls beyond requested endDate -> use calibrated for final partial cycle
+        replayMatch = null;
+      }
+    }
+
+    const expCandle = allCandles[targetExpIdx];
+    const expiryDate = expCandle.date;
+    const actualDays = Math.max(1, dateDiffDays(openDate, expiryDate));
+    const tauYears = actualDays / 365;
+    const spotClose = replayMatch ? replayMatch.settlementPrice : expCandle.close;
+
+    cycleNum++;
+    const startTotalEquityUsd = workingEquityUsd + distributedCashUsd;
+    const activeBaseCapital = workingEquityUsd;
+
+    // Determine collateral & borrow accrual over the exact days of this cycle
+    const earnsCollateralYield =
+      !isCoinHolding && config.collateralPoolId !== "none";
+    const usesBorrowMargin =
+      !isCoinHolding && config.marginMode === "borrow_usdc" && !skipReason;
+
+    const borrowedUsd = usesBorrowMargin
+      ? activeBaseCapital * (config.targetLtvPct / 100)
+      : 0;
+
+    let collateralYieldUsd = 0;
+    let borrowInterestUsd = 0;
+
+    for (let d = curIdx + 1; d <= targetExpIdx; d++) {
+      const dayStr = allCandles[d].date;
+      const colRate = getCollateralRate(dayStr).supplyApy;
+      const borRate = getDeriveBorrowRate(dayStr).borrowApy;
+
+      totalSimulatedDays++;
+      if (usesBorrowMargin && borRate > colRate) {
+        negativeCarryDays++;
+      }
+
+      if (earnsCollateralYield) {
+        collateralYieldUsd += activeBaseCapital * (colRate / 365);
+      }
+      if (usesBorrowMargin) {
+        borrowInterestUsd += borrowedUsd * (borRate / 365);
+      }
+    }
+
+    // Option pricing & sizing
+    let dataSource: "DERIVE_REAL" | "CALIBRATED_IV" = replayMatch
+      ? "DERIVE_REAL"
+      : "CALIBRATED_IV";
+    let strike = replayMatch ? replayMatch.strike : targetStrike;
+    let entryIv = replayMatch ? replayMatch.impliedIv : baseIv;
+    let instrumentName = replayMatch
+      ? replayMatch.instrumentName
+      : `${config.currency}-${expiryDate.replace(/-/g, "")}-${Math.round(strike)}-${optionType}`;
+
+    let entryMarkPerContract = 0;
+    let entryDelta = 0;
+    let contracts = 0;
+    let notionalUsd = 0;
+    let grossPremiumUsd = 0;
+    let protectivePutStrike: number | undefined;
+    let protectivePutCostUsd = 0;
+    let slippageUsd = 0;
+    let exchangeFeeUsd = 0;
+    let platformHiddenSpreadUsd = 0;
+    let netOptionPremiumUsd = 0;
+    let assignmentOrCapLossUsd = 0;
+    let wasAssigned = false;
+    let wasEarlyClosed = false;
+    let earlyCloseReason: string | undefined;
+    let peakLtvPct = usesBorrowMargin ? config.targetLtvPct : 0;
+    let liquidationBreached = false;
+
+    if (!skipReason) {
+      if (replayMatch) {
+        entryMarkPerContract = replayMatch.markPriceUsd;
+        const bsCheck = blackScholes(spotOpen, strike, tauYears, 0, entryIv, optionType);
+        entryDelta = bsCheck.delta;
+      } else {
+        // Apply realistic equity/crypto skew (+6% relative IV for OTM puts, -3% for OTM calls)
+        const skewAdj = optionType === "P" ? 1.06 : 0.97;
+        const skewedIv = Math.max(0.1, entryIv * skewAdj);
+        const bs = blackScholes(spotOpen, strike, tauYears, 0, skewedIv, optionType);
+        entryMarkPerContract = bs.price;
+        entryDelta = bs.delta;
+        entryIv = skewedIv;
+      }
+
+      // Contract sizing
+      const allocFrac = config.optionAllocationPct / 100;
+      if (isCoinHolding) {
+        contracts = workingCoins * allocFrac;
+        notionalUsd = contracts * spotOpen;
+      } else {
+        const marginBackingUsd = usesBorrowMargin ? borrowedUsd : activeBaseCapital;
+        notionalUsd = marginBackingUsd * allocFrac;
+        contracts = strike > 0 ? notionalUsd / strike : 0;
+      }
+
+      grossPremiumUsd = contracts * entryMarkPerContract;
+      slippageUsd = grossPremiumUsd * (config.slippageHaircutPct / 100);
+      if (config.useDeriveFees) {
+        const feePerContract = Math.min(
+          bundle.live.takerFeeRate * spotOpen,
+          bundle.live.markPriceFeeCap * entryMarkPerContract
+        );
+        exchangeFeeUsd = contracts * feePerContract;
+      }
+      platformHiddenSpreadUsd = grossPremiumUsd * (config.hiddenSpreadMarkupPct / 100);
+
+      // Collar protective put leg
+      if (config.strategy === "collar" && optionType === "C") {
+        let pStrike = spotOpen * (1 - config.collarPutOtmPct / 100);
+        if (config.roundStrikes) {
+          pStrike = roundStrike(pStrike, bundle.live.strikeStep);
+        }
+        protectivePutStrike = pStrike;
+        const putBs = blackScholes(spotOpen, pStrike, tauYears, 0, entryIv * 1.08, "P");
+        protectivePutCostUsd =
+          contracts * putBs.price * (1 + config.slippageHaircutPct / 100);
+      }
+
+      netOptionPremiumUsd =
+        grossPremiumUsd -
+        slippageUsd -
+        exchangeFeeUsd -
+        platformHiddenSpreadUsd -
+        protectivePutCostUsd;
+
+      // Intra-cycle monitoring: LTV stress + optional early Take-Profit / Stop-Loss
+      for (let d = curIdx + 1; d < targetExpIdx; d++) {
+        const dayCandle = allCandles[d];
+        const remDays = Math.max(0.25, dateDiffDays(dayCandle.date, expiryDate));
+        const remTau = remDays / 365;
+        const dayIv = ivMap.get(dayCandle.date) ?? entryIv;
+
+        if (usesBorrowMargin) {
+          const worstPutLoss = contracts * Math.max(0, strike - dayCandle.low);
+          const effLtv =
+            activeBaseCapital > 0
+              ? ((borrowedUsd + worstPutLoss) / activeBaseCapital) * 100
+              : 100;
+          if (effLtv > peakLtvPct) peakLtvPct = effLtv;
+          if (effLtv >= config.liquidationThresholdPct) {
+            liquidationBreached = true;
+          }
+        }
+
+        if (config.enableTakeProfitStopLoss && !wasEarlyClosed && entryMarkPerContract > 0) {
+          const curMark = blackScholes(
+            dayCandle.close,
+            strike,
+            remTau,
+            0,
+            dayIv,
+            optionType
+          ).price;
+
+          const tpTarget = entryMarkPerContract * (1 - config.takeProfitPct / 100);
+          const slTarget = entryMarkPerContract * config.stopLossMultiple;
+
+          if (curMark <= tpTarget) {
+            wasEarlyClosed = true;
+            earlyCloseReason = `Take-profit on ${dayCandle.date} (${config.takeProfitPct}% captured)`;
+            assignmentOrCapLossUsd =
+              -contracts * curMark * (1 + config.slippageHaircutPct / 200);
+          } else if (curMark >= slTarget) {
+            wasEarlyClosed = true;
+            earlyCloseReason = `Stop-loss on ${dayCandle.date} (${config.stopLossMultiple}x entry)`;
+            assignmentOrCapLossUsd =
+              -contracts * curMark * (1 + config.slippageHaircutPct / 200);
+          }
+        }
+      }
+
+      // Expiry settlement (if not closed early)
+      if (!wasEarlyClosed) {
+        if (optionType === "C") {
+          if (spotClose > strike) {
+            wasAssigned = true;
+            assignmentOrCapLossUsd = -contracts * (spotClose - strike);
+          }
+          // Collar protective put payoff if market crashed
+          if (protectivePutStrike && spotClose < protectivePutStrike) {
+            assignmentOrCapLossUsd += contracts * (protectivePutStrike - spotClose);
+          }
+        } else {
+          if (spotClose < strike) {
+            wasAssigned = true;
+            assignmentOrCapLossUsd = -contracts * (strike - spotClose);
+            if (usesBorrowMargin) {
+              const expLtv =
+                activeBaseCapital > 0
+                  ? ((borrowedUsd + contracts * (strike - spotClose)) / activeBaseCapital) * 100
+                  : 100;
+              if (expLtv > peakLtvPct) peakLtvPct = expLtv;
+              if (expLtv >= config.liquidationThresholdPct) liquidationBreached = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (liquidationBreached) liquidationCount++;
+
+    // Underlying spot move if holding coins (Covered Call, Collar, or Wheel COIN leg)
+    const underlyingMoveUsd = isCoinHolding ? workingCoins * (spotClose - spotOpen) : 0;
+
+    // Platform management & performance fees
+    const managementFeeUsd =
+      activeBaseCapital * (config.managementFeeAnnualPct / 100) * tauYears;
+    const positiveOptionYield = Math.max(0, netOptionPremiumUsd);
+    const performanceFeeUsd = positiveOptionYield * (config.performanceFeePct / 100);
+    const totalPlatformRevenueUsd =
+      managementFeeUsd + performanceFeeUsd + platformHiddenSpreadUsd;
+
+    // Cycle Net PnL
+    const netCyclePnlUsd =
+      underlyingMoveUsd +
+      netOptionPremiumUsd +
+      collateralYieldUsd -
+      borrowInterestUsd +
+      assignmentOrCapLossUsd -
+      managementFeeUsd -
+      performanceFeeUsd;
+
+    const cycleReturnPct =
+      startTotalEquityUsd > 0 ? (netCyclePnlUsd / startTotalEquityUsd) * 100 : 0;
+
+    // Update working capital / coin balances & Wheel state
+    if (config.autoCompound) {
+      workingEquityUsd = Math.max(0, activeBaseCapital + netCyclePnlUsd);
+    } else {
+      // Distribute positive net cash yield (premium + collateral - borrow - fees); keep principal & assignment impact in vault
+      const cashYield =
+        netOptionPremiumUsd +
+        collateralYieldUsd -
+        borrowInterestUsd -
+        managementFeeUsd -
+        performanceFeeUsd;
+      if (cashYield > 0) {
+        distributedCashUsd += cashYield;
+        workingEquityUsd = Math.max(
+          0,
+          activeBaseCapital + underlyingMoveUsd + assignmentOrCapLossUsd
+        );
+      } else {
+        workingEquityUsd = Math.max(0, activeBaseCapital + netCyclePnlUsd);
+      }
+    }
+
+    // Update Wheel state transitions
+    if (config.strategy === "wheel" && wasAssigned && !wasEarlyClosed) {
+      if (wheelHolding === "USDC" && optionType === "P") {
+        wheelHolding = "COIN";
+        workingCoins = spotClose > 0 ? workingEquityUsd / spotClose : 0;
+      } else if (wheelHolding === "COIN" && optionType === "C") {
+        wheelHolding = "USDC";
+        workingCoins = spotClose > 0 ? workingEquityUsd / spotClose : 0;
+      }
+    } else {
+      workingCoins = spotClose > 0 ? workingEquityUsd / spotClose : 0;
+    }
+
+    const endTotalEquityUsd = workingEquityUsd + distributedCashUsd;
+    const endTotalCoins = spotClose > 0 ? endTotalEquityUsd / spotClose : 0;
+
+    // Update daily equity series across this cycle
+    for (let d = curIdx + 1; d <= targetExpIdx; d++) {
+      const dayCandle = allCandles[d];
+      const frac = (d - curIdx) / Math.max(1, targetExpIdx - curIdx);
+      const dayColRate = getCollateralRate(dayCandle.date).supplyApy;
+      const dayBorRate = getDeriveBorrowRate(dayCandle.date).borrowApy;
+
+      // Stable benchmark compounds daily using the selected DefiLlama pool (or 4.4% T-bill fallback if "none")
+      const benchStableApy =
+        config.collateralPoolId === "none" ? 0.044 : dayColRate;
+      stableBenchmarkUsd *= 1 + benchStableApy / 365;
+
+      const hodlUsd = hodlCoins * dayCandle.close;
+
+      // Mark-to-market daily strategy equity smoothly across the cycle
+      let dayStrategyUsd: number;
+      if (d === targetExpIdx) {
+        dayStrategyUsd = endTotalEquityUsd;
+      } else {
+        const interimSpotMove = isCoinHolding
+          ? workingCoins * (dayCandle.close - spotOpen)
+          : 0;
+        const interimIntrinsic =
+          !skipReason && !wasEarlyClosed
+            ? optionType === "C"
+              ? -contracts * Math.max(0, dayCandle.close - strike)
+              : -contracts * Math.max(0, strike - dayCandle.close)
+            : 0;
+        const interimCarry =
+          (netOptionPremiumUsd +
+            collateralYieldUsd -
+            borrowInterestUsd -
+            managementFeeUsd -
+            performanceFeeUsd) *
+          frac;
+        dayStrategyUsd = Math.max(
+          0,
+          startTotalEquityUsd + interimSpotMove + interimIntrinsic + interimCarry
+        );
+      }
+
+      if (dayStrategyUsd > peakStrategyUsd) peakStrategyUsd = dayStrategyUsd;
+      if (hodlUsd > peakHodlUsd) peakHodlUsd = hodlUsd;
+      const dd =
+        peakStrategyUsd > 0 ? ((dayStrategyUsd - peakStrategyUsd) / peakStrategyUsd) * 100 : 0;
+      const hodlDd = peakHodlUsd > 0 ? ((hodlUsd - peakHodlUsd) / peakHodlUsd) * 100 : 0;
+      if (dd < maxDrawdownPct) maxDrawdownPct = dd;
+      if (hodlDd < hodlMaxDrawdownPct) hodlMaxDrawdownPct = hodlDd;
+
+      let event: DailyEquityPoint["event"];
+      if (d === targetExpIdx) {
+        if (liquidationBreached) event = "liquidation";
+        else if (skipReason) event = "skipped";
+        else if (wasAssigned) event = "assigned";
+      }
+
+      dailySeries.push({
+        date: dayCandle.date,
+        strategyUsd: Number(dayStrategyUsd.toFixed(2)),
+        strategyCoins: Number((dayCandle.close > 0 ? dayStrategyUsd / dayCandle.close : 0).toFixed(6)),
+        hodlUsd: Number(hodlUsd.toFixed(2)),
+        stableUsd: Number(stableBenchmarkUsd.toFixed(2)),
+        drawdownPct: Number(dd.toFixed(2)),
+        hodlDrawdownPct: Number(hodlDd.toFixed(2)),
+        spot: dayCandle.close,
+        ivPct: Number(((ivMap.get(dayCandle.date) ?? entryIv) * 100).toFixed(2)),
+        collateralApyPct: Number((dayColRate * 100).toFixed(2)),
+        borrowApyPct: Number((dayBorRate * 100).toFixed(2)),
+        event,
+      });
+    }
+
+    if (peakLtvPct > globalPeakLtvPct) globalPeakLtvPct = peakLtvPct;
+
+    // Accumulate attribution
+    grossOptionPremiumsUsd += grossPremiumUsd;
+    protectivePutCostUsdTotal += protectivePutCostUsd;
+    collateralYieldUsdTotal += collateralYieldUsd;
+    assignmentLossesUsdTotal += assignmentOrCapLossUsd;
+    borrowInterestUsdTotal += borrowInterestUsd;
+    slippageAndExchangeFeesUsdTotal += slippageUsd + exchangeFeeUsd;
+    platformFeesTotalUsd += totalPlatformRevenueUsd;
+
+    // Plain-English receipt for non-quant inspection
+    let plainEnglishSummary = "";
+    if (skipReason) {
+      plainEnglishSummary = `Skipped selling options (${skipReason}). Held ${
+        isCoinHolding ? `${config.currency} spot` : "collateral earning base yield"
+      }; net cycle PnL ${formatMoney(netCyclePnlUsd)}.`;
+    } else if (wasEarlyClosed) {
+      plainEnglishSummary = `Sold ${contracts.toFixed(3)} ${instrumentName} for ${formatMoney(
+        grossPremiumUsd
+      )} gross; ${earlyCloseReason}. Net PnL: ${formatMoney(netCyclePnlUsd)}.`;
+    } else if (wasAssigned) {
+      plainEnglishSummary =
+        optionType === "C"
+          ? `Spot rallied from ${formatMoney(spotOpen)} to ${formatMoney(
+              spotClose
+            )} — above your ${formatMoney(strike)} call strike. Upside capped (settlement cost ${formatMoney(
+              assignmentOrCapLossUsd
+            )}), partially offset by ${formatMoney(netOptionPremiumUsd)} net premium.`
+          : `Spot dropped from ${formatMoney(spotOpen)} to ${formatMoney(
+              spotClose
+            )} — below your ${formatMoney(strike)} put strike. Assigned with ${formatMoney(
+              assignmentOrCapLossUsd
+            )} settlement hit vs ${formatMoney(netOptionPremiumUsd)} premium + ${formatMoney(
+              collateralYieldUsd
+            )} collateral yield.`;
+    } else {
+      plainEnglishSummary = `Expired safely OTM (${formatMoney(spotOpen)} → ${formatMoney(
+        spotClose
+      )}, strike ${formatMoney(strike)}). Kept 100% of ${formatMoney(
+        netOptionPremiumUsd
+      )} net option premium${
+        collateralYieldUsd > 0 ? ` + ${formatMoney(collateralYieldUsd)} collateral yield` : ""
+      }.`;
+    }
+
+    cycles.push({
+      cycleIndex: cycleNum,
+      openDate,
+      expiryDate,
+      actualDays,
+      dataSource,
+      leg: skipReason
+        ? "SKIPPED"
+        : config.strategy === "collar"
+        ? "COLLAR"
+        : optionType === "C"
+        ? "CALL"
+        : "PUT",
+      skipReason,
+      instrumentName: skipReason ? "SKIPPED" : instrumentName,
+      spotOpen,
+      spotClose,
+      strike: skipReason ? 0 : strike,
+      protectivePutStrike,
+      entryIv,
+      entryDelta,
+      contracts,
+      notionalUsd,
+      grossPremiumUsd,
+      protectivePutCostUsd,
+      slippageUsd,
+      exchangeFeeUsd,
+      platformHiddenSpreadUsd,
+      netOptionPremiumUsd,
+      collateralYieldUsd,
+      borrowInterestUsd,
+      assignmentOrCapLossUsd,
+      managementFeeUsd,
+      performanceFeeUsd,
+      totalPlatformRevenueUsd,
+      netCyclePnlUsd,
+      cycleReturnPct,
+      wasAssigned,
+      wasEarlyClosed,
+      earlyCloseReason,
+      peakLtvPct,
+      liquidationBreached,
+      startEquityUsd: startTotalEquityUsd,
+      endEquityUsd: endTotalEquityUsd,
+      endCoins: endTotalCoins,
+      hodlEquityUsd: hodlCoins * spotClose,
+      stableEquityUsd: stableBenchmarkUsd,
+      plainEnglishSummary,
+    });
+
+    curIdx = targetExpIdx;
+  }
+
+  // Final aggregate metrics
+  const finalDay = dailySeries[dailySeries.length - 1];
+  const totalDays = Math.max(1, dateDiffDays(allCandles[startIdx].date, allCandles[endIdx].date));
+  const years = totalDays / 365;
+
+  const endEquityUsd = finalDay.strategyUsd;
+  const netReturnUsd = endEquityUsd - startCapital;
+  const netReturnPct = (netReturnUsd / startCapital) * 100;
+  const annualizedApyPct =
+    endEquityUsd > 0 && years > 0
+      ? (Math.pow(endEquityUsd / startCapital, 1 / years) - 1) * 100
+      : -100;
+
+  const hodlEndUsd = finalDay.hodlUsd;
+  const hodlReturnPct = ((hodlEndUsd - startCapital) / startCapital) * 100;
+  const hodlAnnualizedPct =
+    hodlEndUsd > 0 && years > 0
+      ? (Math.pow(hodlEndUsd / startCapital, 1 / years) - 1) * 100
+      : -100;
+
+  const stableEndUsd = finalDay.stableUsd;
+  const stableReturnPct = ((stableEndUsd - startCapital) / startCapital) * 100;
+
+  const endCoins = finalDay.strategyCoins;
+  const coinReturnPct = ((endCoins - startCoins) / startCoins) * 100;
+
+  // Daily return stats for Sharpe / Sortino
+  const dailyRets: number[] = [];
+  for (let i = 1; i < dailySeries.length; i++) {
+    const prev = dailySeries[i - 1].strategyUsd;
+    const cur = dailySeries[i].strategyUsd;
+    if (prev > 0) dailyRets.push((cur - prev) / prev);
+  }
+  const meanDaily =
+    dailyRets.length > 0 ? dailyRets.reduce((a, b) => a + b, 0) / dailyRets.length : 0;
+  const rfDaily = 0.042 / 365;
+  const stdDaily =
+    dailyRets.length > 1
+      ? Math.sqrt(
+          dailyRets.reduce((a, b) => a + (b - meanDaily) ** 2, 0) / (dailyRets.length - 1)
+        )
+      : 0;
+  const downRets = dailyRets.filter((r) => r < rfDaily);
+  const downDev =
+    downRets.length > 1
+      ? Math.sqrt(
+          downRets.reduce((a, b) => a + (b - rfDaily) ** 2, 0) / (downRets.length - 1)
+        )
+      : 0;
+
+  const sharpeRatio = stdDaily > 1e-8 ? ((meanDaily - rfDaily) / stdDaily) * Math.sqrt(365) : 0;
+  const sortinoRatio = downDev > 1e-8 ? ((meanDaily - rfDaily) / downDev) * Math.sqrt(365) : 0;
+
+  const activeCycles = cycles.filter((c) => c.leg !== "SKIPPED");
+  const otmWins = activeCycles.filter((c) => !c.wasAssigned && c.netCyclePnlUsd >= 0).length;
+  const assignedCount = activeCycles.filter((c) => c.wasAssigned).length;
+  const winRatePct =
+    activeCycles.length > 0 ? ((activeCycles.length - assignedCount) / activeCycles.length) * 100 : 0;
+  const assignmentRatePct =
+    activeCycles.length > 0 ? (assignedCount / activeCycles.length) * 100 : 0;
+  void otmWins;
+
+  const cycleReturns = cycles.map((c) => c.cycleReturnPct);
+  const worstCyclePct = cycleReturns.length > 0 ? Math.min(...cycleReturns) : 0;
+  const bestCyclePct = cycleReturns.length > 0 ? Math.max(...cycleReturns) : 0;
+
+  // Platform business economics scaled to Target Vault TVL
+  const avgCapital = (startCapital + endEquityUsd) / 2 || startCapital;
+  const platformYieldOnCapitalAnnualPct =
+    years > 0 ? (platformFeesTotalUsd / avgCapital / years) * 100 : 0;
+  const projectedAnnualPlatformRevUsd =
+    config.targetVaultTvlUsd * (platformYieldOnCapitalAnnualPct / 100);
+  const tvlFor500kArrUsd =
+    platformYieldOnCapitalAnnualPct > 0.01
+      ? 500_000 / (platformYieldOnCapitalAnnualPct / 100)
+      : Infinity;
+  const tvlFor1mArrUsd =
+    platformYieldOnCapitalAnnualPct > 0.01
+      ? 1_000_000 / (platformYieldOnCapitalAnnualPct / 100)
+      : Infinity;
+
+  // Live liquidity constraint: compare Target TVL vs Derive OI + USDC pool liquidity
+  const relevantLiquidityUsd =
+    config.strategy === "cash_secured_put" && config.marginMode === "borrow_usdc"
+      ? Math.min(
+          Math.max(1, bundle.live.usdcPoolAvailableUsd / Math.max(0.1, config.targetLtvPct / 100)),
+          Math.max(500_000, bundle.live.totalOptionOpenInterestUsd * 2)
+        )
+      : Math.max(500_000, bundle.live.totalOptionOpenInterestUsd);
+
+  const liquidityUtilizationRatioPct =
+    relevantLiquidityUsd > 0 ? (config.targetVaultTvlUsd / relevantLiquidityUsd) * 100 : 999;
+
+  const metrics: BacktestResult["metrics"] = {
+    startDate: allCandles[startIdx].date,
+    endDate: allCandles[endIdx].date,
+    totalDays,
+    totalCycles: cycles.length,
+    activeCycles: activeCycles.length,
+    skippedCycles: cycles.length - activeCycles.length,
+    deriveRealCycles: cycles.filter((c) => c.dataSource === "DERIVE_REAL" && c.leg !== "SKIPPED")
+      .length,
+    calibratedIvCycles: cycles.filter(
+      (c) => c.dataSource === "CALIBRATED_IV" && c.leg !== "SKIPPED"
+    ).length,
+
+    startCapitalUsd: startCapital,
+    endEquityUsd,
+    netReturnUsd,
+    netReturnPct,
+    annualizedApyPct: Math.max(-100, Math.min(2000, annualizedApyPct)),
+
+    hodlEndUsd,
+    hodlReturnPct,
+    hodlAnnualizedPct: Math.max(-100, Math.min(2000, hodlAnnualizedPct)),
+    alphaVsHodlPct: netReturnPct - hodlReturnPct,
+
+    stableEndUsd,
+    stableReturnPct,
+    alphaVsStablePct: netReturnPct - stableReturnPct,
+
+    startCoins,
+    endCoins,
+    coinReturnPct,
+
+    winRatePct,
+    assignmentRatePct,
+    maxDrawdownPct,
+    hodlMaxDrawdownPct,
+    sharpeRatio,
+    sortinoRatio,
+    worstCyclePct,
+    bestCyclePct,
+    peakLtvPct: globalPeakLtvPct,
+    liquidationCount,
+    negativeCarryDaysPct:
+      totalSimulatedDays > 0 ? (negativeCarryDays / totalSimulatedDays) * 100 : 0,
+
+    grossOptionPremiumsUsd,
+    protectivePutCostUsd: protectivePutCostUsdTotal,
+    collateralYieldUsd: collateralYieldUsdTotal,
+    assignmentLossesUsd: assignmentLossesUsdTotal,
+    borrowInterestUsd: borrowInterestUsdTotal,
+    slippageAndExchangeFeesUsd: slippageAndExchangeFeesUsdTotal,
+    platformFeesTotalUsd,
+
+    platformYieldOnCapitalAnnualPct,
+    projectedAnnualPlatformRevUsd,
+    tvlFor500kArrUsd,
+    tvlFor1mArrUsd,
+    liquidityUtilizationRatioPct,
+  };
+
+  const viability = scoreViability(config, metrics, bundle.live);
+
+  return {
+    config,
+    cycles,
+    dailySeries,
+    metrics,
+    viability,
+  };
+}
