@@ -138,7 +138,10 @@ export function EquityChart({ result, baseline }: Props) {
                 borderColor: "#263047",
                 borderRadius: 10,
                 fontSize: 12,
+                color: "#e2e8f0",
               }}
+              labelStyle={{ color: "#f8fafc", fontWeight: 600 }}
+              itemStyle={{ color: "#e2e8f0" }}
               formatter={(value: number, name: string) => {
                 if (typeof value !== "number") return [value, name];
                 if (view === "drawdown") return [`${value.toFixed(2)}%`, name];

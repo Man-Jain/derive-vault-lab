@@ -203,8 +203,14 @@ export function AnalyticsTabs({
                       borderColor: "#263047",
                       borderRadius: 8,
                       fontSize: 12,
+                      color: "#e2e8f0",
                     }}
-                    formatter={(v: number) => [`$${v.toLocaleString("en-US")}`, "USD Impact"]}
+                    labelStyle={{ color: "#f8fafc", fontWeight: 600 }}
+                    itemStyle={{ color: "#e2e8f0" }}
+                    formatter={(v: number) => [
+                      `${v < 0 ? "-" : ""}$${Math.abs(v).toLocaleString("en-US")}`,
+                      "USD Impact",
+                    ]}
                   />
                   <Bar dataKey="value" radius={[4, 4, 0, 0]} isAnimationActive={false}>
                     {attributionData.map((entry, idx) => (
@@ -246,7 +252,10 @@ export function AnalyticsTabs({
                       borderColor: "#263047",
                       borderRadius: 8,
                       fontSize: 12,
+                      color: "#e2e8f0",
                     }}
+                    labelStyle={{ color: "#f8fafc", fontWeight: 600 }}
+                    itemStyle={{ color: "#e2e8f0" }}
                     formatter={(v: number) => [`${v >= 0 ? "+" : ""}${v}%`, "Cycle Return"]}
                     labelFormatter={(lbl, payload) => {
                       const p = payload?.[0]?.payload as { date?: string; leg?: string } | undefined;
@@ -363,7 +372,10 @@ export function AnalyticsTabs({
                       borderColor: "#263047",
                       borderRadius: 8,
                       fontSize: 12,
+                      color: "#e2e8f0",
                     }}
+                    labelStyle={{ color: "#f8fafc", fontWeight: 600 }}
+                    itemStyle={{ color: "#e2e8f0" }}
                   />
                   <Legend wrapperStyle={{ fontSize: 11 }} />
                   <Line
@@ -412,7 +424,10 @@ export function AnalyticsTabs({
                       borderColor: "#263047",
                       borderRadius: 8,
                       fontSize: 12,
+                      color: "#e2e8f0",
                     }}
+                    labelStyle={{ color: "#f8fafc", fontWeight: 600 }}
+                    itemStyle={{ color: "#e2e8f0" }}
                     formatter={(v: number, name: string) => [`${v.toFixed(2)}%`, name]}
                   />
                   <Legend wrapperStyle={{ fontSize: 11 }} />
