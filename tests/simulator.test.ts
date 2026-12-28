@@ -188,4 +188,80 @@ describe("Covered Call & Structured Vault Simulator", () => {
     const cells = runParameterSweep(bundle, [], cfg);
     expect(cells).toHaveLength(25);
   });
+
+  it("degen_lotto captures moonshot bull rallies with zero liquidation risk", () => {
+    // 14 days flat, then violent +55% bull surge
+    const prices = [
+      ...Array.from({ length: 15 }, () => 100),
+      ...Array.from({ length: 15 }, (_, i) => 100 * Math.pow(1.03, i + 1)),
+    ];
+    const bundle = makeSyntheticBundle(prices);
+    const cfg = {
+      ...makeDefaultConfig(),
+      currency: "SOL",
+      strategy: "degen_lotto" as const,
+      pricingMode: "calibrated_iv" as const,
+      startDate: bundle.spotCandles[0].date,
+      endDate: bundle.spotCandles[bundle.spotCandles.length - 1].date,
+      tenorDays: 14,
+      targetDelta: 0.15,
+      lottoBudgetPct: 3,
+      collateralPoolId: "custom",
+      customCollateralAprPct: 5.0,
+      roundStrikes: false,
+    };
+
+    const res = runBacktest(bundle, [], cfg);
+    expect(res.metrics.liquidationCount).toBe(0);
+    expect(res.metrics.netReturnPct).toBeGreaterThan(15);
+    expect(res.metrics.bestCyclePct).toBeGreaterThan(15);
+    expect(res.cycles.some((c) => c.leg === "LOTTO_CALL")).toBe(true);
+  });
+
+  it("risk_reversal funds upside calls using short put proceeds", () => {
+    // Strong rally from 50k -> 70k
+    const prices = Array.from({ length: 30 }, (_, i) => 50000 * Math.pow(1.012, i));
+    const bundle = makeSyntheticBundle(prices);
+    const cfg = {
+      ...makeDefaultConfig(),
+      strategy: "risk_reversal" as const,
+      pricingMode: "calibrated_iv" as const,
+      startDate: bundle.spotCandles[0].date,
+      endDate: bundle.spotCandles[bundle.spotCandles.length - 1].date,
+      tenorDays: 14,
+      targetDelta: 0.25,
+      riskRevCallDelta: 0.15,
+      marginMode: "direct_margin" as const,
+      roundStrikes: false,
+    };
+
+    const res = runBacktest(bundle, [], cfg);
+    expect(res.metrics.grossOptionPremiumsUsd).toBeGreaterThan(0);
+    expect(res.metrics.protectivePutCostUsd).toBeGreaterThan(0);
+    expect(res.metrics.netReturnPct).toBeGreaterThan(10);
+    expect(res.cycles[0].leg).toBe("RISK_REV");
+  });
+
+  it("strangle volatility bomb wins big on violent crash or rally", () => {
+    // Violent -40% crash over 14 days
+    const prices = Array.from({ length: 20 }, (_, i) => 2000 * Math.pow(0.965, i));
+    const bundle = makeSyntheticBundle(prices);
+    const cfg = {
+      ...makeDefaultConfig(),
+      currency: "ETH",
+      strategy: "strangle" as const,
+      pricingMode: "calibrated_iv" as const,
+      startDate: bundle.spotCandles[0].date,
+      endDate: bundle.spotCandles[bundle.spotCandles.length - 1].date,
+      tenorDays: 14,
+      targetDelta: 0.15,
+      lottoBudgetPct: 4,
+      roundStrikes: false,
+    };
+
+    const res = runBacktest(bundle, [], cfg);
+    expect(res.metrics.liquidationCount).toBe(0);
+    expect(res.metrics.netReturnPct).toBeGreaterThan(10);
+    expect(res.cycles[0].leg).toBe("STRANGLE");
+  });
 });

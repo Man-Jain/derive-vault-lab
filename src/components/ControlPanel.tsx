@@ -215,6 +215,9 @@ export function ControlPanel({
             <option value="cash_secured_put">Cash-Secured Put (Deposit Stable → Sell OTM Puts)</option>
             <option value="wheel">Dual Investment / Wheel (Buy Low ↔ Sell High)</option>
             <option value="collar">Protected Collar (Sell Call + Buy Crash Put)</option>
+            <option value="degen_lotto">Degen Lotto (Yield / Budget → Buy OTM Calls)</option>
+            <option value="risk_reversal">Turbo Risk-Reversal (Sell Put → Buy Leveraged Calls)</option>
+            <option value="strangle">Volatility Bomb (Buy OTM Call + Put Strangle)</option>
           </select>
         </div>
 
@@ -320,6 +323,58 @@ export function ControlPanel({
           </div>
         )}
 
+        {(config.strategy === "degen_lotto" || config.strategy === "strangle") && (
+          <div>
+            <div className="flex justify-between text-[11px]">
+              <span className="text-slate-400">Option Ticket Budget / Cycle</span>
+              <span className="font-mono text-amber-300">
+                {config.lottoBudgetPct === 0
+                  ? "0% (Yield-Only Shield)"
+                  : `${config.lottoBudgetPct}% of Vault`}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={15}
+              step={0.5}
+              value={config.lottoBudgetPct}
+              onChange={(e) => onChange({ lottoBudgetPct: Number(e.target.value) })}
+              className="w-full accent-amber-500"
+            />
+            <p className="mt-1 text-[10px] text-slate-500">
+              {config.lottoBudgetPct === 0
+                ? "Shield Mode: spends only sUSDe/collateral yield earned each cycle (0% principal risk)."
+                : config.strategy === "strangle"
+                ? `Splits ${config.lottoBudgetPct}%/cycle 50/50 between OTM Calls & OTM Puts (0% liquidation risk).`
+                : `Spends ${config.lottoBudgetPct}%/cycle buying OTM Calls for 10x+ moonshots (0% liquidation risk).`}
+            </p>
+          </div>
+        )}
+
+        {config.strategy === "risk_reversal" && (
+          <div>
+            <div className="flex justify-between text-[11px]">
+              <span className="text-slate-400">Upside Call Delta (Funded by Put)</span>
+              <span className="font-mono text-sky-300">
+                {(config.riskRevCallDelta * 100).toFixed(0)}Δ Calls
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.05}
+              max={0.35}
+              step={0.01}
+              value={config.riskRevCallDelta}
+              onChange={(e) => onChange({ riskRevCallDelta: Number(e.target.value) })}
+              className="w-full accent-sky-500"
+            />
+            <p className="mt-1 text-[10px] text-slate-500">
+              Sells {(config.targetDelta * 100).toFixed(0)}Δ Puts above, and uses 100% of net put premium to buy {(config.riskRevCallDelta * 100).toFixed(0)}Δ Calls.
+            </p>
+          </div>
+        )}
+
         <div className="flex items-center justify-between text-xs">
           <label className="flex items-center gap-2 text-slate-300">
             <input
@@ -345,7 +400,13 @@ export function ControlPanel({
       {/* 3. DefiLlama Collateral & Derive Borrow Stack */}
       <Section
         title="3. Stable Collateral (DefiLlama) & LTV"
-        defaultOpen={config.strategy === "cash_secured_put" || config.strategy === "wheel"}
+        defaultOpen={
+          config.strategy === "cash_secured_put" ||
+          config.strategy === "wheel" ||
+          config.strategy === "degen_lotto" ||
+          config.strategy === "risk_reversal" ||
+          config.strategy === "strangle"
+        }
       >
         <div>
           <label className="mb-1 block text-[11px] text-slate-400">
@@ -384,71 +445,79 @@ export function ControlPanel({
           </div>
         )}
 
-        <div>
-          <label className="mb-1 block text-[11px] text-slate-400">Margin Setup</label>
-          <div className="grid grid-cols-2 gap-1 rounded-lg border border-[#232c42] bg-[#0b0e16] p-0.5 text-[10px]">
-            <button
-              onClick={() => onChange({ marginMode: "borrow_usdc" })}
-              className={`rounded py-1 font-semibold ${
-                config.marginMode === "borrow_usdc"
-                  ? "bg-indigo-500/30 text-indigo-200"
-                  : "text-slate-400"
-              }`}
-            >
-              Derive Borrow USDC
-            </button>
-            <button
-              onClick={() => onChange({ marginMode: "direct_margin" })}
-              className={`rounded py-1 font-semibold ${
-                config.marginMode === "direct_margin"
-                  ? "bg-indigo-500/30 text-indigo-200"
-                  : "text-slate-400"
-              }`}
-            >
-              Direct Margin (0%)
-            </button>
+        {config.strategy === "degen_lotto" || config.strategy === "strangle" ? (
+          <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[11px] text-emerald-200">
+            Long Options Only — Direct Margin (0% Borrow, 0% Liquidation Risk)
           </div>
-        </div>
-
-        {config.marginMode === "borrow_usdc" && (
-          <div>
-            <div className="flex justify-between text-[11px]">
-              <span className="text-slate-400">Target Borrow LTV</span>
-              <span
-                className={`font-mono font-semibold ${
-                  config.targetLtvPct >= 65 ? "text-amber-400" : "text-emerald-300"
-                }`}
-              >
-                {config.targetLtvPct}% (Liq @ {config.liquidationThresholdPct}%)
-              </span>
+        ) : (
+          <>
+            <div>
+              <label className="mb-1 block text-[11px] text-slate-400">Margin Setup</label>
+              <div className="grid grid-cols-2 gap-1 rounded-lg border border-[#232c42] bg-[#0b0e16] p-0.5 text-[10px]">
+                <button
+                  onClick={() => onChange({ marginMode: "borrow_usdc" })}
+                  className={`rounded py-1 font-semibold ${
+                    config.marginMode === "borrow_usdc"
+                      ? "bg-indigo-500/30 text-indigo-200"
+                      : "text-slate-400"
+                  }`}
+                >
+                  Derive Borrow USDC
+                </button>
+                <button
+                  onClick={() => onChange({ marginMode: "direct_margin" })}
+                  className={`rounded py-1 font-semibold ${
+                    config.marginMode === "direct_margin"
+                      ? "bg-indigo-500/30 text-indigo-200"
+                      : "text-slate-400"
+                  }`}
+                >
+                  Direct Margin (0%)
+                </button>
+              </div>
             </div>
-            <input
-              type="range"
-              min={15}
-              max={70}
-              step={5}
-              value={config.targetLtvPct}
-              onChange={(e) => onChange({ targetLtvPct: Number(e.target.value) })}
-              className="w-full accent-indigo-500"
-            />
-          </div>
-        )}
 
-        <div>
-          <div className="flex justify-between text-[11px]">
-            <span className="text-slate-400">Option Notional Allocation</span>
-            <span className="font-mono text-slate-200">{config.optionAllocationPct}%</span>
-          </div>
-          <input
-            type="range"
-            min={25}
-            max={100}
-            step={5}
-            value={config.optionAllocationPct}
-            onChange={(e) => onChange({ optionAllocationPct: Number(e.target.value) })}
-            className="w-full accent-indigo-500"
-          />
-        </div>
+            {config.marginMode === "borrow_usdc" && (
+              <div>
+                <div className="flex justify-between text-[11px]">
+                  <span className="text-slate-400">Target Borrow LTV</span>
+                  <span
+                    className={`font-mono font-semibold ${
+                      config.targetLtvPct >= 65 ? "text-amber-400" : "text-emerald-300"
+                    }`}
+                  >
+                    {config.targetLtvPct}% (Liq @ {config.liquidationThresholdPct}%)
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={15}
+                  max={70}
+                  step={5}
+                  value={config.targetLtvPct}
+                  onChange={(e) => onChange({ targetLtvPct: Number(e.target.value) })}
+                  className="w-full accent-indigo-500"
+                />
+              </div>
+            )}
+
+            <div>
+              <div className="flex justify-between text-[11px]">
+                <span className="text-slate-400">Option Notional Allocation</span>
+                <span className="font-mono text-slate-200">{config.optionAllocationPct}%</span>
+              </div>
+              <input
+                type="range"
+                min={25}
+                max={100}
+                step={5}
+                value={config.optionAllocationPct}
+                onChange={(e) => onChange({ optionAllocationPct: Number(e.target.value) })}
+                className="w-full accent-indigo-500"
+              />
+            </div>
+          </>
+        )}
       </Section>
 
       {/* 4. Active Regime Filters */}

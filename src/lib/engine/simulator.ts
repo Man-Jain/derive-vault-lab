@@ -199,11 +199,16 @@ export function runBacktest(
     const targetTenorDays = Math.max(1, dateDiffDays(openDate, allCandles[targetExpIdx].date));
 
     // Decide which option leg this cycle trades
+    const isLongOnlyStrategy =
+      config.strategy === "degen_lotto" || config.strategy === "strangle";
+    const isRiskReversal = config.strategy === "risk_reversal";
+    const isConvexStrategy = isLongOnlyStrategy || isRiskReversal;
     const isCoinHolding =
       config.strategy === "covered_call" ||
       config.strategy === "collar" ||
       (config.strategy === "wheel" && wheelHolding === "COIN");
-    const optionType: "C" | "P" = isCoinHolding ? "C" : "P";
+    const optionType: "C" | "P" =
+      isCoinHolding || config.strategy === "degen_lotto" ? "C" : "P";
 
     // Evaluate Active Regime Filters (strictly causal: uses data <= curIdx)
     let skipReason: string | undefined;
@@ -290,7 +295,10 @@ export function runBacktest(
     const earnsCollateralYield =
       !isCoinHolding && config.collateralPoolId !== "none";
     const usesBorrowMargin =
-      !isCoinHolding && config.marginMode === "borrow_usdc" && !skipReason;
+      !isCoinHolding &&
+      !isLongOnlyStrategy &&
+      config.marginMode === "borrow_usdc" &&
+      !skipReason;
 
     const borrowedUsd = usesBorrowMargin
       ? activeBaseCapital * (config.targetLtvPct / 100)
@@ -330,6 +338,9 @@ export function runBacktest(
     let entryMarkPerContract = 0;
     let entryDelta = 0;
     let contracts = 0;
+    let callContracts = 0;
+    let putContracts = 0;
+    let callStrike: number | undefined;
     let notionalUsd = 0;
     let grossPremiumUsd = 0;
     let protectivePutStrike: number | undefined;
@@ -360,115 +371,321 @@ export function runBacktest(
         entryIv = skewedIv;
       }
 
-      // Contract sizing
-      const allocFrac = config.optionAllocationPct / 100;
-      if (isCoinHolding) {
-        contracts = workingCoins * allocFrac;
+      if (config.strategy === "degen_lotto") {
+        // Buy far-OTM Calls using yield-only (budgetPct=0) or fixed % of vault capital per cycle
+        const budgetPct = config.lottoBudgetPct ?? 3;
+        const budgetUsd =
+          budgetPct <= 0
+            ? collateralYieldUsd
+            : activeBaseCapital * (budgetPct / 100);
+        const slipPer = entryMarkPerContract * (config.slippageHaircutPct / 100);
+        const feePer = config.useDeriveFees
+          ? Math.min(
+              bundle.live.takerFeeRate * spotOpen,
+              bundle.live.markPriceFeeCap * entryMarkPerContract
+            )
+          : 0;
+        const hiddenPer = entryMarkPerContract * (config.hiddenSpreadMarkupPct / 100);
+        const askPer = entryMarkPerContract + slipPer + feePer + hiddenPer;
+        contracts = askPer > 0 && budgetUsd > 0 ? budgetUsd / askPer : 0;
+        callContracts = contracts;
+        callStrike = strike;
         notionalUsd = contracts * spotOpen;
-      } else {
-        const marginBackingUsd = usesBorrowMargin ? borrowedUsd : activeBaseCapital;
-        notionalUsd = marginBackingUsd * allocFrac;
-        contracts = strike > 0 ? notionalUsd / strike : 0;
-      }
 
-      grossPremiumUsd = contracts * entryMarkPerContract;
-      slippageUsd = grossPremiumUsd * (config.slippageHaircutPct / 100);
-      if (config.useDeriveFees) {
-        const feePerContract = Math.min(
-          bundle.live.takerFeeRate * spotOpen,
-          bundle.live.markPriceFeeCap * entryMarkPerContract
-        );
-        exchangeFeeUsd = contracts * feePerContract;
-      }
-      platformHiddenSpreadUsd = grossPremiumUsd * (config.hiddenSpreadMarkupPct / 100);
+        grossPremiumUsd = -contracts * entryMarkPerContract;
+        slippageUsd = contracts * slipPer;
+        exchangeFeeUsd = contracts * feePer;
+        platformHiddenSpreadUsd = contracts * hiddenPer;
+        netOptionPremiumUsd =
+          grossPremiumUsd - slippageUsd - exchangeFeeUsd - platformHiddenSpreadUsd;
 
-      // Collar protective put leg
-      if (config.strategy === "collar" && optionType === "C") {
-        let pStrike = spotOpen * (1 - config.collarPutOtmPct / 100);
+        if (spotClose > strike && contracts > 0) {
+          wasAssigned = true;
+          assignmentOrCapLossUsd = contracts * (spotClose - strike);
+        }
+      } else if (config.strategy === "strangle") {
+        // Buy OTM Call + OTM Put strangle (50/50 USD split of ticket budget)
+        let cStrike =
+          config.strikeMode === "delta"
+            ? strikeFromTargetDelta(spotOpen, tauYears, 0, baseIv, effDelta, "C")
+            : spotOpen * (1 + effOtmPct / 100);
+        let pStrike =
+          config.strikeMode === "delta"
+            ? strikeFromTargetDelta(spotOpen, tauYears, 0, baseIv, effDelta, "P")
+            : spotOpen * (1 - effOtmPct / 100);
         if (config.roundStrikes) {
+          cStrike = roundStrike(cStrike, bundle.live.strikeStep);
           pStrike = roundStrike(pStrike, bundle.live.strikeStep);
         }
+        strike = cStrike;
+        callStrike = cStrike;
         protectivePutStrike = pStrike;
-        const putBs = blackScholes(spotOpen, pStrike, tauYears, 0, entryIv * 1.08, "P");
-        protectivePutCostUsd =
-          contracts * putBs.price * (1 + config.slippageHaircutPct / 100);
-      }
+        instrumentName = `${config.currency}-${expiryDate.replace(/-/g, "")}-${Math.round(
+          pStrike
+        )}P/${Math.round(cStrike)}C`;
 
-      netOptionPremiumUsd =
-        grossPremiumUsd -
-        slippageUsd -
-        exchangeFeeUsd -
-        platformHiddenSpreadUsd -
-        protectivePutCostUsd;
+        const cBs = blackScholes(spotOpen, cStrike, tauYears, 0, Math.max(0.1, baseIv * 0.97), "C");
+        const pBs = blackScholes(spotOpen, pStrike, tauYears, 0, Math.max(0.1, baseIv * 1.06), "P");
+        entryDelta = Math.abs(cBs.delta) + Math.abs(pBs.delta);
 
-      // Intra-cycle monitoring: LTV stress + optional early Take-Profit / Stop-Loss
-      for (let d = curIdx + 1; d < targetExpIdx; d++) {
-        const dayCandle = allCandles[d];
-        const remDays = Math.max(0.25, dateDiffDays(dayCandle.date, expiryDate));
-        const remTau = remDays / 365;
-        const dayIv = ivMap.get(dayCandle.date) ?? entryIv;
+        const cSlip = cBs.price * (config.slippageHaircutPct / 100);
+        const pSlip = pBs.price * (config.slippageHaircutPct / 100);
+        const cFee = config.useDeriveFees
+          ? Math.min(bundle.live.takerFeeRate * spotOpen, bundle.live.markPriceFeeCap * cBs.price)
+          : 0;
+        const pFee = config.useDeriveFees
+          ? Math.min(bundle.live.takerFeeRate * spotOpen, bundle.live.markPriceFeeCap * pBs.price)
+          : 0;
+        const cHidden = cBs.price * (config.hiddenSpreadMarkupPct / 100);
+        const pHidden = pBs.price * (config.hiddenSpreadMarkupPct / 100);
 
-        if (usesBorrowMargin) {
-          const worstPutLoss = contracts * Math.max(0, strike - dayCandle.low);
-          const effLtv =
-            activeBaseCapital > 0
-              ? ((borrowedUsd + worstPutLoss) / activeBaseCapital) * 100
-              : 100;
-          if (effLtv > peakLtvPct) peakLtvPct = effLtv;
-          if (effLtv >= config.liquidationThresholdPct) {
-            liquidationBreached = true;
+        const budgetPct = config.lottoBudgetPct ?? 4;
+        const budgetUsd =
+          budgetPct <= 0
+            ? collateralYieldUsd
+            : activeBaseCapital * (budgetPct / 100);
+        const halfBudget = Math.max(0, budgetUsd * 0.5);
+        const cAsk = cBs.price + cSlip + cFee + cHidden;
+        const pAsk = pBs.price + pSlip + pFee + pHidden;
+
+        callContracts = cAsk > 0 ? halfBudget / cAsk : 0;
+        putContracts = pAsk > 0 ? halfBudget / pAsk : 0;
+        contracts = callContracts + putContracts;
+        notionalUsd = contracts * spotOpen;
+
+        grossPremiumUsd = -(callContracts * cBs.price + putContracts * pBs.price);
+        slippageUsd = callContracts * cSlip + putContracts * pSlip;
+        exchangeFeeUsd = callContracts * cFee + putContracts * pFee;
+        platformHiddenSpreadUsd = callContracts * cHidden + putContracts * pHidden;
+        netOptionPremiumUsd =
+          grossPremiumUsd - slippageUsd - exchangeFeeUsd - platformHiddenSpreadUsd;
+
+        const callPayoff = callContracts * Math.max(0, spotClose - cStrike);
+        const putPayoff = putContracts * Math.max(0, pStrike - spotClose);
+        assignmentOrCapLossUsd = callPayoff + putPayoff;
+        wasAssigned = assignmentOrCapLossUsd > 0;
+      } else if (config.strategy === "risk_reversal") {
+        // Sell OTM Put -> spend 100% of net put proceeds buying leveraged OTM Calls
+        const allocFrac = config.optionAllocationPct / 100;
+        const marginBackingUsd = usesBorrowMargin ? borrowedUsd : activeBaseCapital;
+        notionalUsd = marginBackingUsd * allocFrac;
+        putContracts = strike > 0 ? notionalUsd / strike : 0;
+        contracts = putContracts;
+
+        const putGross = putContracts * entryMarkPerContract;
+        const putSlip = putGross * (config.slippageHaircutPct / 100);
+        const putFee = config.useDeriveFees
+          ? putContracts *
+            Math.min(
+              bundle.live.takerFeeRate * spotOpen,
+              bundle.live.markPriceFeeCap * entryMarkPerContract
+            )
+          : 0;
+        const putHidden = putGross * (config.hiddenSpreadMarkupPct / 100);
+        const netPutProceeds = Math.max(0, putGross - putSlip - putFee - putHidden);
+
+        const cDelta = Math.max(0.05, Math.min(0.4, config.riskRevCallDelta ?? 0.15));
+        let cStrike =
+          config.strikeMode === "delta"
+            ? strikeFromTargetDelta(spotOpen, tauYears, 0, baseIv, cDelta, "C")
+            : spotOpen * (1 + effOtmPct / 100);
+        if (config.roundStrikes) {
+          cStrike = roundStrike(cStrike, bundle.live.strikeStep);
+        }
+        callStrike = cStrike;
+        protectivePutStrike = strike;
+        instrumentName = `${config.currency}-${expiryDate.replace(/-/g, "")}-${Math.round(
+          strike
+        )}P→${Math.round(cStrike)}C`;
+
+        const cBs = blackScholes(spotOpen, cStrike, tauYears, 0, Math.max(0.1, baseIv * 0.97), "C");
+        const cSlipPer = cBs.price * (config.slippageHaircutPct / 100);
+        const cFeePer = config.useDeriveFees
+          ? Math.min(bundle.live.takerFeeRate * spotOpen, bundle.live.markPriceFeeCap * cBs.price)
+          : 0;
+        const cAskPer = cBs.price + cSlipPer + cFeePer;
+        callContracts = cAskPer > 0 ? netPutProceeds / cAskPer : 0;
+
+        grossPremiumUsd = putGross;
+        protectivePutCostUsd = callContracts * cBs.price;
+        slippageUsd = putSlip + callContracts * cSlipPer;
+        exchangeFeeUsd = putFee + callContracts * cFeePer;
+        platformHiddenSpreadUsd = putHidden;
+        netOptionPremiumUsd =
+          grossPremiumUsd -
+          slippageUsd -
+          exchangeFeeUsd -
+          platformHiddenSpreadUsd -
+          protectivePutCostUsd;
+
+        // Intra-cycle monitoring on short put leg (LTV + Stop-Loss)
+        for (let d = curIdx + 1; d < targetExpIdx; d++) {
+          const dayCandle = allCandles[d];
+          const remDays = Math.max(0.25, dateDiffDays(dayCandle.date, expiryDate));
+          const remTau = remDays / 365;
+          const dayIv = ivMap.get(dayCandle.date) ?? entryIv;
+
+          if (usesBorrowMargin) {
+            const worstPutLoss = putContracts * Math.max(0, strike - dayCandle.low);
+            const effLtv =
+              activeBaseCapital > 0
+                ? ((borrowedUsd + worstPutLoss) / activeBaseCapital) * 100
+                : 100;
+            if (effLtv > peakLtvPct) peakLtvPct = effLtv;
+            if (effLtv >= config.liquidationThresholdPct) {
+              liquidationBreached = true;
+            }
+          }
+
+          if (config.enableTakeProfitStopLoss && !wasEarlyClosed && entryMarkPerContract > 0) {
+            const curPutMark = blackScholes(
+              dayCandle.close,
+              strike,
+              remTau,
+              0,
+              dayIv,
+              "P"
+            ).price;
+            const slTarget = entryMarkPerContract * config.stopLossMultiple;
+            if (curPutMark >= slTarget) {
+              wasEarlyClosed = true;
+              earlyCloseReason = `Short-put stop-loss on ${dayCandle.date} (${config.stopLossMultiple}x entry)`;
+              assignmentOrCapLossUsd =
+                -putContracts * curPutMark * (1 + config.slippageHaircutPct / 200);
+            }
           }
         }
 
-        if (config.enableTakeProfitStopLoss && !wasEarlyClosed && entryMarkPerContract > 0) {
-          const curMark = blackScholes(
-            dayCandle.close,
-            strike,
-            remTau,
-            0,
-            dayIv,
-            optionType
-          ).price;
-
-          const tpTarget = entryMarkPerContract * (1 - config.takeProfitPct / 100);
-          const slTarget = entryMarkPerContract * config.stopLossMultiple;
-
-          if (curMark <= tpTarget) {
-            wasEarlyClosed = true;
-            earlyCloseReason = `Take-profit on ${dayCandle.date} (${config.takeProfitPct}% captured)`;
-            assignmentOrCapLossUsd =
-              -contracts * curMark * (1 + config.slippageHaircutPct / 200);
-          } else if (curMark >= slTarget) {
-            wasEarlyClosed = true;
-            earlyCloseReason = `Stop-loss on ${dayCandle.date} (${config.stopLossMultiple}x entry)`;
-            assignmentOrCapLossUsd =
-              -contracts * curMark * (1 + config.slippageHaircutPct / 200);
+        // Expiry settlement: bought calls always settle at expiry; short put settles if not stopped out
+        const callPayoff = callContracts * Math.max(0, spotClose - cStrike);
+        let putLoss = 0;
+        if (!wasEarlyClosed && spotClose < strike) {
+          wasAssigned = true;
+          putLoss = -putContracts * (strike - spotClose);
+          if (usesBorrowMargin) {
+            const expLtv =
+              activeBaseCapital > 0
+                ? ((borrowedUsd + putContracts * (strike - spotClose)) / activeBaseCapital) * 100
+                : 100;
+            if (expLtv > peakLtvPct) peakLtvPct = expLtv;
+            if (expLtv >= config.liquidationThresholdPct) liquidationBreached = true;
           }
+        } else if (callPayoff > 0) {
+          wasAssigned = true;
         }
-      }
-
-      // Expiry settlement (if not closed early)
-      if (!wasEarlyClosed) {
-        if (optionType === "C") {
-          if (spotClose > strike) {
-            wasAssigned = true;
-            assignmentOrCapLossUsd = -contracts * (spotClose - strike);
-          }
-          // Collar protective put payoff if market crashed
-          if (protectivePutStrike && spotClose < protectivePutStrike) {
-            assignmentOrCapLossUsd += contracts * (protectivePutStrike - spotClose);
-          }
+        assignmentOrCapLossUsd += callPayoff + putLoss;
+      } else {
+        // Existing Short-Option / Collar / Wheel Strategies
+        // Contract sizing
+        const allocFrac = config.optionAllocationPct / 100;
+        if (isCoinHolding) {
+          contracts = workingCoins * allocFrac;
+          notionalUsd = contracts * spotOpen;
         } else {
-          if (spotClose < strike) {
-            wasAssigned = true;
-            assignmentOrCapLossUsd = -contracts * (strike - spotClose);
-            if (usesBorrowMargin) {
-              const expLtv =
-                activeBaseCapital > 0
-                  ? ((borrowedUsd + contracts * (strike - spotClose)) / activeBaseCapital) * 100
-                  : 100;
-              if (expLtv > peakLtvPct) peakLtvPct = expLtv;
-              if (expLtv >= config.liquidationThresholdPct) liquidationBreached = true;
+          const marginBackingUsd = usesBorrowMargin ? borrowedUsd : activeBaseCapital;
+          notionalUsd = marginBackingUsd * allocFrac;
+          contracts = strike > 0 ? notionalUsd / strike : 0;
+        }
+
+        grossPremiumUsd = contracts * entryMarkPerContract;
+        slippageUsd = grossPremiumUsd * (config.slippageHaircutPct / 100);
+        if (config.useDeriveFees) {
+          const feePerContract = Math.min(
+            bundle.live.takerFeeRate * spotOpen,
+            bundle.live.markPriceFeeCap * entryMarkPerContract
+          );
+          exchangeFeeUsd = contracts * feePerContract;
+        }
+        platformHiddenSpreadUsd = grossPremiumUsd * (config.hiddenSpreadMarkupPct / 100);
+
+        // Collar protective put leg
+        if (config.strategy === "collar" && optionType === "C") {
+          let pStrike = spotOpen * (1 - config.collarPutOtmPct / 100);
+          if (config.roundStrikes) {
+            pStrike = roundStrike(pStrike, bundle.live.strikeStep);
+          }
+          protectivePutStrike = pStrike;
+          const putBs = blackScholes(spotOpen, pStrike, tauYears, 0, entryIv * 1.08, "P");
+          protectivePutCostUsd =
+            contracts * putBs.price * (1 + config.slippageHaircutPct / 100);
+        }
+
+        netOptionPremiumUsd =
+          grossPremiumUsd -
+          slippageUsd -
+          exchangeFeeUsd -
+          platformHiddenSpreadUsd -
+          protectivePutCostUsd;
+
+        // Intra-cycle monitoring: LTV stress + optional early Take-Profit / Stop-Loss
+        for (let d = curIdx + 1; d < targetExpIdx; d++) {
+          const dayCandle = allCandles[d];
+          const remDays = Math.max(0.25, dateDiffDays(dayCandle.date, expiryDate));
+          const remTau = remDays / 365;
+          const dayIv = ivMap.get(dayCandle.date) ?? entryIv;
+
+          if (usesBorrowMargin) {
+            const worstPutLoss = contracts * Math.max(0, strike - dayCandle.low);
+            const effLtv =
+              activeBaseCapital > 0
+                ? ((borrowedUsd + worstPutLoss) / activeBaseCapital) * 100
+                : 100;
+            if (effLtv > peakLtvPct) peakLtvPct = effLtv;
+            if (effLtv >= config.liquidationThresholdPct) {
+              liquidationBreached = true;
+            }
+          }
+
+          if (config.enableTakeProfitStopLoss && !wasEarlyClosed && entryMarkPerContract > 0) {
+            const curMark = blackScholes(
+              dayCandle.close,
+              strike,
+              remTau,
+              0,
+              dayIv,
+              optionType
+            ).price;
+
+            const tpTarget = entryMarkPerContract * (1 - config.takeProfitPct / 100);
+            const slTarget = entryMarkPerContract * config.stopLossMultiple;
+
+            if (curMark <= tpTarget) {
+              wasEarlyClosed = true;
+              earlyCloseReason = `Take-profit on ${dayCandle.date} (${config.takeProfitPct}% captured)`;
+              assignmentOrCapLossUsd =
+                -contracts * curMark * (1 + config.slippageHaircutPct / 200);
+            } else if (curMark >= slTarget) {
+              wasEarlyClosed = true;
+              earlyCloseReason = `Stop-loss on ${dayCandle.date} (${config.stopLossMultiple}x entry)`;
+              assignmentOrCapLossUsd =
+                -contracts * curMark * (1 + config.slippageHaircutPct / 200);
+            }
+          }
+        }
+
+        // Expiry settlement (if not closed early)
+        if (!wasEarlyClosed) {
+          if (optionType === "C") {
+            if (spotClose > strike) {
+              wasAssigned = true;
+              assignmentOrCapLossUsd = -contracts * (spotClose - strike);
+            }
+            // Collar protective put payoff if market crashed
+            if (protectivePutStrike && spotClose < protectivePutStrike) {
+              assignmentOrCapLossUsd += contracts * (protectivePutStrike - spotClose);
+            }
+          } else {
+            if (spotClose < strike) {
+              wasAssigned = true;
+              assignmentOrCapLossUsd = -contracts * (strike - spotClose);
+              if (usesBorrowMargin) {
+                const expLtv =
+                  activeBaseCapital > 0
+                    ? ((borrowedUsd + contracts * (strike - spotClose)) / activeBaseCapital) * 100
+                    : 100;
+                if (expLtv > peakLtvPct) peakLtvPct = expLtv;
+                if (expLtv >= config.liquidationThresholdPct) liquidationBreached = true;
+              }
             }
           }
         }
@@ -483,7 +700,9 @@ export function runBacktest(
     // Platform management & performance fees
     const managementFeeUsd =
       activeBaseCapital * (config.managementFeeAnnualPct / 100) * tauYears;
-    const positiveOptionYield = Math.max(0, netOptionPremiumUsd);
+    const positiveOptionYield = isConvexStrategy
+      ? Math.max(0, netOptionPremiumUsd + assignmentOrCapLossUsd)
+      : Math.max(0, netOptionPremiumUsd);
     const performanceFeeUsd = positiveOptionYield * (config.performanceFeePct / 100);
     const totalPlatformRevenueUsd =
       managementFeeUsd + performanceFeeUsd + platformHiddenSpreadUsd;
@@ -557,6 +776,39 @@ export function runBacktest(
       let dayStrategyUsd: number;
       if (d === targetExpIdx) {
         dayStrategyUsd = endTotalEquityUsd;
+      } else if (isConvexStrategy && !skipReason) {
+        const remDays = Math.max(0.25, dateDiffDays(dayCandle.date, expiryDate));
+        const remTau = remDays / 365;
+        const dayIv = ivMap.get(dayCandle.date) ?? entryIv;
+        let bsOptionMarkUsd = 0;
+
+        if (config.strategy === "degen_lotto" && callStrike) {
+          bsOptionMarkUsd =
+            callContracts *
+            blackScholes(dayCandle.close, callStrike, remTau, 0, Math.max(0.1, dayIv * 0.97), "C").price;
+        } else if (config.strategy === "strangle" && callStrike && protectivePutStrike) {
+          bsOptionMarkUsd =
+            callContracts *
+              blackScholes(dayCandle.close, callStrike, remTau, 0, Math.max(0.1, dayIv * 0.97), "C").price +
+            putContracts *
+              blackScholes(dayCandle.close, protectivePutStrike, remTau, 0, Math.max(0.1, dayIv * 1.06), "P").price;
+        } else if (config.strategy === "risk_reversal" && callStrike) {
+          const longCallMark =
+            callContracts *
+            blackScholes(dayCandle.close, callStrike, remTau, 0, Math.max(0.1, dayIv * 0.97), "C").price;
+          const shortPutMark = wasEarlyClosed
+            ? assignmentOrCapLossUsd
+            : -putContracts *
+              blackScholes(dayCandle.close, strike, remTau, 0, Math.max(0.1, dayIv * 1.06), "P").price;
+          bsOptionMarkUsd = longCallMark + shortPutMark;
+        }
+
+        const interimCarry =
+          (collateralYieldUsd - borrowInterestUsd - managementFeeUsd - performanceFeeUsd) * frac;
+        dayStrategyUsd = Math.max(
+          0,
+          startTotalEquityUsd + netOptionPremiumUsd + bsOptionMarkUsd + interimCarry
+        );
       } else {
         const interimSpotMove = isCoinHolding
           ? workingCoins * (dayCandle.close - spotOpen)
@@ -625,9 +877,51 @@ export function runBacktest(
     // Plain-English receipt for non-quant inspection
     let plainEnglishSummary = "";
     if (skipReason) {
-      plainEnglishSummary = `Skipped selling options (${skipReason}). Held ${
+      plainEnglishSummary = `Skipped options (${skipReason}). Held ${
         isCoinHolding ? `${config.currency} spot` : "collateral earning base yield"
       }; net cycle PnL ${formatMoney(netCyclePnlUsd)}.`;
+    } else if (config.strategy === "degen_lotto") {
+      plainEnglishSummary = wasAssigned
+        ? `MOONSHOT HIT! Bought ${callContracts.toFixed(3)} ${instrumentName} calls for ${formatMoney(
+            Math.abs(netOptionPremiumUsd)
+          )}; spot surged ${formatMoney(spotOpen)} → ${formatMoney(spotClose)} past ${formatMoney(
+            strike
+          )}, paying ${formatMoney(assignmentOrCapLossUsd)} (Net: ${formatMoney(netCyclePnlUsd)}).`
+        : `Bought ${callContracts.toFixed(3)} ${instrumentName} calls for ${formatMoney(
+            Math.abs(netOptionPremiumUsd)
+          )}; spot settled ${formatMoney(spotClose)} below ${formatMoney(
+            strike
+          )} strike. Collateral yield +${formatMoney(collateralYieldUsd)}; Net: ${formatMoney(
+            netCyclePnlUsd
+          )}.`;
+    } else if (config.strategy === "strangle") {
+      plainEnglishSummary = wasAssigned
+        ? `VOL BOMB HIT! Spent ${formatMoney(
+            Math.abs(netOptionPremiumUsd)
+          )} on ${putContracts.toFixed(2)}P/${callContracts.toFixed(2)}C (${formatMoney(
+            protectivePutStrike ?? 0
+          )}P / ${formatMoney(callStrike ?? strike)}C); spot moved ${formatMoney(
+            spotOpen
+          )} → ${formatMoney(spotClose)}, paying ${formatMoney(
+            assignmentOrCapLossUsd
+          )} (Net: ${formatMoney(netCyclePnlUsd)}).`
+        : `Quiet cycle: spent ${formatMoney(Math.abs(netOptionPremiumUsd))} on strangle (${formatMoney(
+            protectivePutStrike ?? 0
+          )}P / ${formatMoney(callStrike ?? strike)}C); spot stayed at ${formatMoney(
+            spotClose
+          )}. Net: ${formatMoney(netCyclePnlUsd)}.`;
+    } else if (config.strategy === "risk_reversal") {
+      plainEnglishSummary = `Sold ${putContracts.toFixed(3)} ${formatMoney(
+        strike
+      )}P (${formatMoney(grossPremiumUsd)} gross) to buy ${callContracts.toFixed(
+        3
+      )} upside ${formatMoney(callStrike ?? 0)}C (${formatMoney(
+        protectivePutCostUsd
+      )} gross). Spot ${formatMoney(spotOpen)} → ${formatMoney(spotClose)}${
+        wasEarlyClosed ? `; ${earlyCloseReason}` : ""
+      }. Option payoff: ${formatMoney(assignmentOrCapLossUsd)}; Net PnL: ${formatMoney(
+        netCyclePnlUsd
+      )}.`;
     } else if (wasEarlyClosed) {
       plainEnglishSummary = `Sold ${contracts.toFixed(3)} ${instrumentName} for ${formatMoney(
         grossPremiumUsd
@@ -667,6 +961,12 @@ export function runBacktest(
         ? "SKIPPED"
         : config.strategy === "collar"
         ? "COLLAR"
+        : config.strategy === "degen_lotto"
+        ? "LOTTO_CALL"
+        : config.strategy === "risk_reversal"
+        ? "RISK_REV"
+        : config.strategy === "strangle"
+        ? "STRANGLE"
         : optionType === "C"
         ? "CALL"
         : "PUT",
@@ -675,6 +975,7 @@ export function runBacktest(
       spotOpen,
       spotClose,
       strike: skipReason ? 0 : strike,
+      callStrike,
       protectivePutStrike,
       entryIv,
       entryDelta,
@@ -764,10 +1065,19 @@ export function runBacktest(
   const sortinoRatio = downDev > 1e-8 ? ((meanDaily - rfDaily) / downDev) * Math.sqrt(365) : 0;
 
   const activeCycles = cycles.filter((c) => c.leg !== "SKIPPED");
+  const isConvexStrategyGlobal =
+    config.strategy === "degen_lotto" ||
+    config.strategy === "risk_reversal" ||
+    config.strategy === "strangle";
   const otmWins = activeCycles.filter((c) => !c.wasAssigned && c.netCyclePnlUsd >= 0).length;
   const assignedCount = activeCycles.filter((c) => c.wasAssigned).length;
+  const positiveCyclesCount = activeCycles.filter((c) => c.netCyclePnlUsd > 0).length;
   const winRatePct =
-    activeCycles.length > 0 ? ((activeCycles.length - assignedCount) / activeCycles.length) * 100 : 0;
+    activeCycles.length > 0
+      ? isConvexStrategyGlobal
+        ? (positiveCyclesCount / activeCycles.length) * 100
+        : ((activeCycles.length - assignedCount) / activeCycles.length) * 100
+      : 0;
   const assignmentRatePct =
     activeCycles.length > 0 ? (assignedCount / activeCycles.length) * 100 : 0;
   void otmWins;
@@ -793,7 +1103,8 @@ export function runBacktest(
 
   // Live liquidity constraint: compare Target TVL vs Derive OI + USDC pool liquidity
   const relevantLiquidityUsd =
-    config.strategy === "cash_secured_put" && config.marginMode === "borrow_usdc"
+    (config.strategy === "cash_secured_put" || config.strategy === "risk_reversal") &&
+    config.marginMode === "borrow_usdc"
       ? Math.min(
           Math.max(1, bundle.live.usdcPoolAvailableUsd / Math.max(0.1, config.targetLtvPct / 100)),
           Math.max(500_000, bundle.live.totalOptionOpenInterestUsd * 2)

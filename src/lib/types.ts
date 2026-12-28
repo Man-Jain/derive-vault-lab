@@ -2,7 +2,10 @@ export type StrategyType =
   | "covered_call"
   | "cash_secured_put"
   | "wheel"
-  | "collar";
+  | "collar"
+  | "degen_lotto"
+  | "risk_reversal"
+  | "strangle";
 
 export type PricingMode = "hybrid" | "derive_real" | "calibrated_iv";
 export type StrikeSelectionMode = "delta" | "otm_pct";
@@ -121,6 +124,10 @@ export interface BacktestConfig {
   // Collar protective put (only used when strategy === 'collar')
   collarPutOtmPct: number; // e.g. 15%
 
+  // Convex / High-Risk Strategies
+  lottoBudgetPct: number; // % of capital spent per cycle on long options (0 = yield-only Shield Mode)
+  riskRevCallDelta: number; // upside call delta bought using short put proceeds (e.g. 0.15)
+
   // Collateral & Leverage (primarily Cash-Secured Put & Wheel USDC legs, optional on Covered Call)
   collateralPoolId: string; // "none" | "custom" | DefiLlama UUID
   customCollateralAprPct: number; // e.g. 4.7
@@ -156,12 +163,13 @@ export interface CycleRecord {
   expiryDate: string;
   actualDays: number;
   dataSource: "DERIVE_REAL" | "CALIBRATED_IV";
-  leg: "CALL" | "PUT" | "COLLAR" | "SKIPPED";
+  leg: "CALL" | "PUT" | "COLLAR" | "LOTTO_CALL" | "RISK_REV" | "STRANGLE" | "SKIPPED";
   skipReason?: string;
   instrumentName: string;
   spotOpen: number;
   spotClose: number;
   strike: number;
+  callStrike?: number;
   protectivePutStrike?: number;
   entryIv: number; // decimal
   entryDelta: number;

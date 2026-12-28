@@ -141,7 +141,7 @@ export default function HomePage() {
                 Derive Vault Viability Lab
               </h1>
               <p className="text-[11px] text-slate-400">
-                Real-data Covered Call, sUSDe Collateral Put &amp; Dual Investment Backtester · Derive v3 + DefiLlama Yields
+                Real-data Covered Call, sUSDe Put, Wheel, Collar, Degen Lotto, Risk-Reversal &amp; Vol Bomb Backtester · Derive v3 + DefiLlama Yields
               </p>
             </div>
           </div>

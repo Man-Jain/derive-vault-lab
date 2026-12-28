@@ -15,6 +15,10 @@ export function scoreViability(
 
   // 1. Depositor Benchmark Alpha check
   const isCoinStrategy = config.strategy === "covered_call" || config.strategy === "collar";
+  const isLongOnlyStrategy = config.strategy === "degen_lotto" || config.strategy === "strangle";
+  const isRiskReversal = config.strategy === "risk_reversal";
+  const isConvexStrategy = isLongOnlyStrategy || isRiskReversal;
+
   if (isCoinStrategy) {
     if (m.alphaVsHodlPct >= 2) {
       score += 18;
@@ -39,6 +43,34 @@ export function scoreViability(
         severity: "fail",
         title: `Underperformed HODL by ${m.alphaVsHodlPct.toFixed(1)}% ("Yield Illusion")`,
         detail: `Collected $${Math.round(m.grossOptionPremiumsUsd).toLocaleString()} in premiums, but upside caps erased $${Math.round(Math.abs(m.assignmentLossesUsd)).toLocaleString()} — users lost ${Math.abs(m.coinReturnPct).toFixed(1)}% of their ${config.currency} stack.`,
+      });
+    }
+  } else if (isConvexStrategy) {
+    if (m.netReturnPct >= 15 && m.alphaVsStablePct > 3) {
+      score += 20;
+      flags.push({
+        id: "alpha",
+        severity: "pass",
+        title: `Explosive Convex Return (+${m.netReturnPct.toFixed(1)}%, Best Cycle +${m.bestCyclePct.toFixed(1)}%)`,
+        detail: `Delivered ${m.annualizedApyPct.toFixed(1)}% annualized net APY vs ${m.stableReturnPct.toFixed(1)}% passive stable and ${m.hodlReturnPct.toFixed(1)}% ${config.currency} HODL.`,
+      });
+    } else if (m.netReturnPct > 0) {
+      score += 5;
+      flags.push({
+        id: "alpha",
+        severity: "warn",
+        title: `Positive Convexity (${m.netReturnPct >= 0 ? "+" : ""}${m.netReturnPct.toFixed(1)}% Net, Best Cycle +${m.bestCyclePct.toFixed(1)}%)`,
+        detail: `Captured breakout upside while keeping net return positive over the window (vs ${m.stableReturnPct.toFixed(1)}% passive stable).`,
+      });
+    } else {
+      score -= 20;
+      flags.push({
+        id: "alpha",
+        severity: "fail",
+        title: `Negative Net Return (${m.netReturnPct.toFixed(1)}%)`,
+        detail: isLongOnlyStrategy
+          ? `Option tickets bled faster than breakout payoffs hit. Try lowering ticket budget/cycle (or 0% Yield-Only Shield), widening tenor to 14D–30D, or lowering delta.`
+          : `Short-put crash losses outweighed upside call payouts in this window. Lower put delta or enable Stop-Loss / Crash Guard.`,
       });
     }
   } else {
@@ -70,39 +102,95 @@ export function scoreViability(
     }
   }
 
-  // 2. Tail-Risk / "Pennies in Front of a Steamroller" Check
-  const assignmentToPremiumRatio =
-    m.grossOptionPremiumsUsd > 0
-      ? Math.abs(m.assignmentLossesUsd) / m.grossOptionPremiumsUsd
-      : 0;
-  if (assignmentToPremiumRatio > 0.85 || m.worstCyclePct < -12) {
-    score -= 15;
-    flags.push({
-      id: "tail",
-      severity: "fail",
-      title: `Severe Tail-Risk Bleed (Worst cycle: ${m.worstCyclePct.toFixed(1)}%)`,
-      detail: `Assignment/cap losses ate ${(assignmentToPremiumRatio * 100).toFixed(0)}% of all collected premiums. A single volatile week can wipe out months of yield.`,
-    });
-  } else if (assignmentToPremiumRatio > 0.45 || m.worstCyclePct < -6) {
-    score -= 5;
-    flags.push({
-      id: "tail",
-      severity: "warn",
-      title: `Moderate Assignment Drag (${(assignmentToPremiumRatio * 100).toFixed(0)}% of premiums)`,
-      detail: `Worst single cycle was ${m.worstCyclePct.toFixed(1)}%. Consider further OTM strikes (10-15Δ) or Vol-Adaptive shifting.`,
-    });
+  // 2. Tail-Risk / Convexity Edge Check
+  if (isLongOnlyStrategy) {
+    const totalSpend = Math.abs(m.grossOptionPremiumsUsd) + m.slippageAndExchangeFeesUsd;
+    const payoffRatio = totalSpend > 0 ? m.assignmentLossesUsd / totalSpend : 0;
+    if (payoffRatio >= 1.25) {
+      score += 12;
+      flags.push({
+        id: "tail",
+        severity: "pass",
+        title: `Strong Convexity Edge (${payoffRatio.toFixed(2)}× Payoff / Spend · 0% Liq Risk)`,
+        detail: `Long options paid out $${Math.round(m.assignmentLossesUsd).toLocaleString()} vs $${Math.round(totalSpend).toLocaleString()} spent (Best cycle: +${m.bestCyclePct.toFixed(1)}%, Max DD: ${m.maxDrawdownPct.toFixed(1)}%).`,
+      });
+    } else if (payoffRatio >= 0.7) {
+      score += 2;
+      flags.push({
+        id: "tail",
+        severity: "warn",
+        title: `Moderate Convexity (${payoffRatio.toFixed(2)}× Payoff / Spend)`,
+        detail: `Options returned ${(payoffRatio * 100).toFixed(0)}% of ticket cost; sUSDe yield helped cushion quiet cycles (Max DD: ${m.maxDrawdownPct.toFixed(1)}%).`,
+      });
+    } else {
+      score -= 10;
+      flags.push({
+        id: "tail",
+        severity: "fail",
+        title: `Low Breakout Hit Rate (${payoffRatio.toFixed(2)}× Payoff / Spend)`,
+        detail: `Market stayed too range-bound for long OTM tickets ($${Math.round(m.assignmentLossesUsd).toLocaleString()} won vs $${Math.round(totalSpend).toLocaleString()} spent).`,
+      });
+    }
+  } else if (isRiskReversal) {
+    if (m.bestCyclePct >= 12 && m.worstCyclePct >= -18) {
+      score += 10;
+      flags.push({
+        id: "tail",
+        severity: "pass",
+        title: `Asymmetric Upside Captured (Best +${m.bestCyclePct.toFixed(1)}% / Worst ${m.worstCyclePct.toFixed(1)}%)`,
+        detail: `Put-funded calls delivered net positive convexity (${m.winRatePct.toFixed(0)}% winning cycles) with Max DD ${m.maxDrawdownPct.toFixed(1)}%.`,
+      });
+    } else if (m.worstCyclePct < -25) {
+      score -= 12;
+      flags.push({
+        id: "tail",
+        severity: "fail",
+        title: `Heavy Short-Put Crash Hit (Worst cycle: ${m.worstCyclePct.toFixed(1)}%)`,
+        detail: `Selling ${Math.round(config.targetDelta * 100)}Δ puts exposed the vault to a sharp drawdown (${m.maxDrawdownPct.toFixed(1)}% Max DD). Enable Stop-Loss or lower Put delta.`,
+      });
+    } else {
+      score += 2;
+      flags.push({
+        id: "tail",
+        severity: "warn",
+        title: `High-Beta Risk-Reversal Swing (Best +${m.bestCyclePct.toFixed(1)}% / Worst ${m.worstCyclePct.toFixed(1)}%)`,
+        detail: `Win rate ${m.winRatePct.toFixed(0)}% across cycles; Max DD ${m.maxDrawdownPct.toFixed(1)}%.`,
+      });
+    }
   } else {
-    score += 10;
-    flags.push({
-      id: "tail",
-      severity: "pass",
-      title: `Controlled Tail Risk (${m.winRatePct.toFixed(0)}% OTM win rate)`,
-      detail: `Assignment drag was only ${(assignmentToPremiumRatio * 100).toFixed(0)}% of premiums; worst cycle ${m.worstCyclePct.toFixed(1)}%.`,
-    });
+    const assignmentToPremiumRatio =
+      m.grossOptionPremiumsUsd > 0
+        ? Math.abs(m.assignmentLossesUsd) / m.grossOptionPremiumsUsd
+        : 0;
+    if (assignmentToPremiumRatio > 0.85 || m.worstCyclePct < -12) {
+      score -= 15;
+      flags.push({
+        id: "tail",
+        severity: "fail",
+        title: `Severe Tail-Risk Bleed (Worst cycle: ${m.worstCyclePct.toFixed(1)}%)`,
+        detail: `Assignment/cap losses ate ${(assignmentToPremiumRatio * 100).toFixed(0)}% of all collected premiums. A single volatile week can wipe out months of yield.`,
+      });
+    } else if (assignmentToPremiumRatio > 0.45 || m.worstCyclePct < -6) {
+      score -= 5;
+      flags.push({
+        id: "tail",
+        severity: "warn",
+        title: `Moderate Assignment Drag (${(assignmentToPremiumRatio * 100).toFixed(0)}% of premiums)`,
+        detail: `Worst single cycle was ${m.worstCyclePct.toFixed(1)}%. Consider further OTM strikes (10-15Δ) or Vol-Adaptive shifting.`,
+      });
+    } else {
+      score += 10;
+      flags.push({
+        id: "tail",
+        severity: "pass",
+        title: `Controlled Tail Risk (${m.winRatePct.toFixed(0)}% OTM win rate)`,
+        detail: `Assignment drag was only ${(assignmentToPremiumRatio * 100).toFixed(0)}% of premiums; worst cycle ${m.worstCyclePct.toFixed(1)}%.`,
+      });
+    }
   }
 
   // 3. Carry & Margin Liquidation Check (Borrow Mode)
-  if (!isCoinStrategy && config.marginMode === "borrow_usdc") {
+  if (!isCoinStrategy && !isLongOnlyStrategy && config.marginMode === "borrow_usdc") {
     if (m.liquidationCount > 0) {
       score -= 25;
       flags.push({

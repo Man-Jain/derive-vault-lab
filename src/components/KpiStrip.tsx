@@ -27,6 +27,10 @@ export function KpiStrip({ result, baseline, live }: Props) {
   const b = baseline?.metrics;
   const isCoin =
     result.config.strategy === "covered_call" || result.config.strategy === "collar";
+  const isConvex =
+    result.config.strategy === "degen_lotto" ||
+    result.config.strategy === "risk_reversal" ||
+    result.config.strategy === "strangle";
 
   const cards = [
     {
@@ -48,17 +52,28 @@ export function KpiStrip({ result, baseline, live }: Props) {
       sub1: isCoin
         ? `HODL: ${fmtPct(m.hodlReturnPct)} · Coin Stack: ${fmtPct(m.coinReturnPct)}`
         : `Passive Stable: ${fmtPct(m.stableReturnPct)} · HODL: ${fmtPct(m.hodlReturnPct)}`,
-      sub2: `Gross Premiums: ${fmtUsd(m.grossOptionPremiumsUsd)}`,
+      sub2: isConvex
+        ? `Option Payoffs: ${fmtUsd(m.assignmentLossesUsd)}`
+        : `Gross Premiums: ${fmtUsd(m.grossOptionPremiumsUsd)}`,
     },
     {
-      label: "Win Rate & Tail Risk",
-      main: `${m.winRatePct.toFixed(1)}% OTM`,
-      mainColor: m.winRatePct >= 75 ? "text-emerald-400" : "text-amber-400",
+      label: isConvex ? "Hit Rate & Best Cycle" : "Win Rate & Tail Risk",
+      main: isConvex
+        ? `${m.winRatePct.toFixed(1)}% Win`
+        : `${m.winRatePct.toFixed(1)}% OTM`,
+      mainColor: isConvex
+        ? m.bestCyclePct >= 15
+          ? "text-emerald-400"
+          : "text-amber-400"
+        : m.winRatePct >= 75
+        ? "text-emerald-400"
+        : "text-amber-400",
       sub1: `Max DD: ${m.maxDrawdownPct.toFixed(1)}% (HODL: ${m.hodlMaxDrawdownPct.toFixed(1)}%)`,
-      sub2:
-        m.peakLtvPct > 0
-          ? `Worst Cycle: ${m.worstCyclePct.toFixed(1)}% · Peak LTV ${m.peakLtvPct.toFixed(0)}%`
-          : `Worst Cycle: ${m.worstCyclePct.toFixed(1)}% · Assigned ${m.assignmentRatePct.toFixed(0)}%`,
+      sub2: isConvex
+        ? `Best: +${m.bestCyclePct.toFixed(1)}% · Worst: ${m.worstCyclePct.toFixed(1)}%`
+        : m.peakLtvPct > 0
+        ? `Worst Cycle: ${m.worstCyclePct.toFixed(1)}% · Peak LTV ${m.peakLtvPct.toFixed(0)}%`
+        : `Worst Cycle: ${m.worstCyclePct.toFixed(1)}% · Assigned ${m.assignmentRatePct.toFixed(0)}%`,
     },
     {
       label: "Risk-Adjusted Score",
@@ -70,7 +85,9 @@ export function KpiStrip({ result, baseline, live }: Props) {
           ? "text-sky-400"
           : "text-rose-400",
       sub1: `Sortino: ${m.sortinoRatio.toFixed(2)}`,
-      sub2: `Assignment Drag: ${fmtUsd(m.assignmentLossesUsd)}`,
+      sub2: isConvex
+        ? `Option Spend: ${fmtUsd(-Math.abs(m.grossOptionPremiumsUsd))}`
+        : `Assignment Drag: ${fmtUsd(m.assignmentLossesUsd)}`,
     },
     {
       label: `Platform ARR @ ${fmtUsd(result.config.targetVaultTvlUsd)}`,

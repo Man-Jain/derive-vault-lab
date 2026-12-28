@@ -57,9 +57,17 @@ export function AnalyticsTabs({
         ? [{ name: "Spot Move", value: Math.round(underlyingDrift) }]
         : []),
       ...(m.protectivePutCostUsd > 0
-        ? [{ name: "Collar Puts", value: -Math.round(m.protectivePutCostUsd) }]
+        ? [
+            {
+              name: result.config.strategy === "risk_reversal" ? "Bought Calls" : "Collar Puts",
+              value: -Math.round(m.protectivePutCostUsd),
+            },
+          ]
         : []),
-      { name: "Assign / Cap", value: Math.round(m.assignmentLossesUsd) },
+      {
+        name: m.assignmentLossesUsd > 0 ? "Opt. Payoff" : "Assign / Cap",
+        value: Math.round(m.assignmentLossesUsd),
+      },
       ...(m.borrowInterestUsd > 0
         ? [{ name: "Borrow Cost", value: -Math.round(m.borrowInterestUsd) }]
         : []),

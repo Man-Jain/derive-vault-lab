@@ -182,8 +182,16 @@ export function CycleLedger({ cycles, currency }: Props) {
                     <td className="px-3 py-2 text-right text-slate-400">
                       {c.leg === "SKIPPED" ? "—" : `${(c.entryIv * 100).toFixed(0)}%`}
                     </td>
-                    <td className="px-3 py-2 text-right text-emerald-400">
-                      +${Math.round(c.netOptionPremiumUsd).toLocaleString()}
+                    <td
+                      className={`px-3 py-2 text-right ${
+                        c.netOptionPremiumUsd >= 0 ? "text-emerald-400" : "text-amber-300"
+                      }`}
+                    >
+                      {c.netOptionPremiumUsd === 0
+                        ? "$0"
+                        : `${c.netOptionPremiumUsd >= 0 ? "+" : "-"}$${Math.round(
+                            Math.abs(c.netOptionPremiumUsd)
+                          ).toLocaleString()}`}
                     </td>
                     <td
                       className={`px-3 py-2 text-right ${
