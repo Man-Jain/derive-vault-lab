@@ -1,6 +1,8 @@
 # Derive Vault Viability Lab
 
-Interactive real-data backtesting workbench for evaluating Web3 structured options vaults — **Covered Calls**, **sUSDe / Stable Collateral-Stacked Cash-Secured Puts**, **Dual Investment / Wheel**, and **Protected Collars** — powered by **Derive v3** and **DefiLlama Yields**.
+**Live App:** [https://derive-vault-lab.vercel.app](https://derive-vault-lab.vercel.app)
+
+Interactive real-data backtesting workbench for evaluating Web3 structured options vaults — **Covered Calls**, **sUSDe / T-Bill Collateral-Stacked Cash-Secured Puts**, **Dual Investment / Wheel**, and **Protected Collars** — powered by **Derive v3**, **DefiLlama Yields**, and **US Treasury Fiscal Data**.
 
 ## Run Locally
 
