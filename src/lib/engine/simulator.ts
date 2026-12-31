@@ -4,6 +4,7 @@ import type {
   CycleRecord,
   DailyEquityPoint,
   DailyRatePoint,
+  LiveMarketSnapshot,
   MarketHistoryBundle,
 } from "../types";
 import {
@@ -371,12 +372,15 @@ export function runBacktest(
         entryIv = skewedIv;
       }
 
+      const cycleMgmtFeeUsd =
+        activeBaseCapital * (config.managementFeeAnnualPct / 100) * tauYears;
+
       if (config.strategy === "degen_lotto") {
-        // Buy far-OTM Calls using yield-only (budgetPct=0) or fixed % of vault capital per cycle
+        // Buy far-OTM Calls using net yield-only (budgetPct=0) or fixed % of vault capital per cycle
         const budgetPct = config.lottoBudgetPct ?? 3;
         const budgetUsd =
           budgetPct <= 0
-            ? collateralYieldUsd
+            ? Math.max(0, collateralYieldUsd - cycleMgmtFeeUsd)
             : activeBaseCapital * (budgetPct / 100);
         const slipPer = entryMarkPerContract * (config.slippageHaircutPct / 100);
         const feePer = config.useDeriveFees
@@ -442,7 +446,7 @@ export function runBacktest(
         const budgetPct = config.lottoBudgetPct ?? 4;
         const budgetUsd =
           budgetPct <= 0
-            ? collateralYieldUsd
+            ? Math.max(0, collateralYieldUsd - cycleMgmtFeeUsd)
             : activeBaseCapital * (budgetPct / 100);
         const halfBudget = Math.max(0, budgetUsd * 0.5);
         const cAsk = cBs.price + cSlip + cFee + cHidden;
@@ -1175,6 +1179,457 @@ export function runBacktest(
   };
 
   const viability = scoreViability(config, metrics, bundle.live);
+
+  return {
+    config,
+    cycles,
+    dailySeries,
+    metrics,
+    viability,
+  };
+}
+
+export function combineBasketLiveSnapshot(
+  bundles: MarketHistoryBundle[],
+  basketCurrency = "BTC+ETH"
+): LiveMarketSnapshot {
+  if (bundles.length === 0) {
+    throw new Error("At least one market bundle is required");
+  }
+  if (bundles.length === 1) return bundles[0].live;
+
+  const totalOi = bundles.reduce((s, b) => s + b.live.totalOptionOpenInterestUsd, 0);
+  const avgSpread =
+    bundles.reduce((s, b) => s + b.live.avgSpreadHaircutPct, 0) / bundles.length;
+  const avgIv = bundles.reduce((s, b) => s + b.live.atmIv, 0) / bundles.length;
+  const avgSpot = bundles.reduce((s, b) => s + b.live.spotPrice, 0) / bundles.length;
+  const avgSpot24h = bundles.reduce((s, b) => s + b.live.spotPrice24h, 0) / bundles.length;
+
+  // Dedupe USDC lending pools by riskUniverseId so shared PRIME pools aren't double-counted
+  const seenRu = new Map<number, LiveMarketSnapshot>();
+  for (const b of bundles) {
+    const existing = seenRu.get(b.live.riskUniverseId);
+    if (!existing || b.live.usdcPoolAvailableUsd < existing.usdcPoolAvailableUsd) {
+      seenRu.set(b.live.riskUniverseId, b.live);
+    }
+  }
+  let usdcAvail = 0;
+  let usdcSupply = 0;
+  for (const l of seenRu.values()) {
+    usdcAvail += l.usdcPoolAvailableUsd;
+    usdcSupply += l.usdcPoolTotalSupplyUsd;
+  }
+
+  const ruNames = Array.from(new Set(bundles.map((b) => b.live.riskUniverseName)));
+  const earliestIdxDates = bundles
+    .map((b) => b.live.earliestIndexDate ?? b.spotCandles[0]?.date ?? null)
+    .filter((d): d is string => Boolean(d))
+    .sort();
+  const earliestSettleDates = bundles
+    .map((b) => b.live.earliestSettlementDate)
+    .filter((d): d is string => Boolean(d))
+    .sort();
+
+  return {
+    currency: basketCurrency,
+    riskUniverseId: bundles[0].live.riskUniverseId,
+    riskUniverseName: ruNames.length === 1 ? ruNames[0] : ruNames.join("+"),
+    spotPrice: avgSpot,
+    spotPrice24h: avgSpot24h,
+    liveOptionCount: bundles.reduce((s, b) => s + b.live.liveOptionCount, 0),
+    totalOptionOpenInterestUsd: totalOi,
+    avgSpreadHaircutPct: Number(avgSpread.toFixed(1)),
+    atmIv: avgIv,
+    takerFeeRate: bundles[0].live.takerFeeRate,
+    makerFeeRate: bundles[0].live.makerFeeRate,
+    markPriceFeeCap: bundles[0].live.markPriceFeeCap,
+    strikeStep: bundles[0].live.strikeStep,
+    usdcPoolAvailableUsd: usdcAvail,
+    usdcPoolBorrowApy:
+      bundles.reduce((s, b) => s + b.live.usdcPoolBorrowApy, 0) / bundles.length,
+    usdcPoolSupplyApy:
+      bundles.reduce((s, b) => s + b.live.usdcPoolSupplyApy, 0) / bundles.length,
+    usdcPoolTotalSupplyUsd: usdcSupply,
+    settlementCount: bundles.reduce((s, b) => s + b.live.settlementCount, 0),
+    earliestSettlementDate: earliestSettleDates[earliestSettleDates.length - 1] ?? null,
+    earliestIndexDate: earliestIdxDates[earliestIdxDates.length - 1] ?? null,
+  };
+}
+
+export function runBasketBacktest(
+  bundles: MarketHistoryBundle[],
+  collateralRates: DailyRatePoint[],
+  config: BacktestConfig
+): BacktestResult {
+  if (bundles.length === 0) {
+    throw new Error("No market bundles provided for basket backtest");
+  }
+  if (bundles.length === 1) {
+    return runBacktest(bundles[0], collateralRates, config);
+  }
+
+  // Clamp to overlapping spot candle range across all legs
+  let firstAvail = bundles[0].spotCandles[0]?.date ?? config.startDate;
+  let lastAvail = bundles[0].spotCandles[bundles[0].spotCandles.length - 1]?.date ?? config.endDate;
+  for (const b of bundles) {
+    const f = b.spotCandles[0]?.date;
+    const l = b.spotCandles[b.spotCandles.length - 1]?.date;
+    if (f && f > firstAvail) firstAvail = f;
+    if (l && l < lastAvail) lastAvail = l;
+  }
+  const effStart = config.startDate < firstAvail ? firstAvail : config.startDate;
+  const effEnd = config.endDate > lastAvail ? lastAvail : config.endDate;
+
+  const legCapital = Math.max(100, config.initialCapitalUsd) / bundles.length;
+  const legTvl = config.targetVaultTvlUsd / bundles.length;
+
+  const legResults = bundles.map((b) =>
+    runBacktest(b, collateralRates, {
+      ...config,
+      currency: b.currency,
+      startDate: effStart,
+      endDate: effEnd,
+      initialCapitalUsd: legCapital,
+      targetVaultTvlUsd: legTvl,
+    })
+  );
+
+  // Merge daily series by date across all legs
+  const legMaps = legResults.map((r) => new Map(r.dailySeries.map((pt) => [pt.date, pt])));
+  const commonDates = legResults[0].dailySeries
+    .map((pt) => pt.date)
+    .filter((d) => legMaps.every((m) => m.has(d)));
+
+  if (commonDates.length < 2) {
+    throw new Error(`Overlapping date range (${effStart} to ${effEnd}) has fewer than 2 days.`);
+  }
+
+  let peakStrategyUsd = 0;
+  let peakHodlUsd = 0;
+  let maxDrawdownPct = 0;
+  let hodlMaxDrawdownPct = 0;
+
+  const dailySeries: DailyEquityPoint[] = commonDates.map((date) => {
+    const pts = legMaps.map((m) => m.get(date)!);
+    const strategyUsd = pts.reduce((s, p) => s + p.strategyUsd, 0);
+    const strategyCoins = pts.reduce((s, p) => s + p.strategyCoins, 0);
+    const hodlUsd = pts.reduce((s, p) => s + p.hodlUsd, 0);
+    const stableUsd = pts.reduce((s, p) => s + p.stableUsd, 0);
+
+    if (strategyUsd > peakStrategyUsd) peakStrategyUsd = strategyUsd;
+    if (hodlUsd > peakHodlUsd) peakHodlUsd = hodlUsd;
+    const drawdownPct =
+      peakStrategyUsd > 0 ? ((strategyUsd - peakStrategyUsd) / peakStrategyUsd) * 100 : 0;
+    const hodlDrawdownPct =
+      peakHodlUsd > 0 ? ((hodlUsd - peakHodlUsd) / peakHodlUsd) * 100 : 0;
+    if (drawdownPct < maxDrawdownPct) maxDrawdownPct = drawdownPct;
+    if (hodlDrawdownPct < hodlMaxDrawdownPct) hodlMaxDrawdownPct = hodlDrawdownPct;
+
+    let event: DailyEquityPoint["event"];
+    if (pts.some((p) => p.event === "liquidation")) event = "liquidation";
+    else if (pts.some((p) => p.event === "assigned")) event = "assigned";
+    else if (pts.every((p) => p.event === "skipped")) event = "skipped";
+
+    return {
+      date,
+      strategyUsd: Number(strategyUsd.toFixed(2)),
+      strategyCoins: Number(strategyCoins.toFixed(6)),
+      hodlUsd: Number(hodlUsd.toFixed(2)),
+      stableUsd: Number(stableUsd.toFixed(2)),
+      drawdownPct: Number(drawdownPct.toFixed(2)),
+      hodlDrawdownPct: Number(hodlDrawdownPct.toFixed(2)),
+      spot: pts.reduce((s, p) => s + p.spot, 0) / pts.length,
+      ivPct: Number((pts.reduce((s, p) => s + p.ivPct, 0) / pts.length).toFixed(2)),
+      collateralApyPct: Number(
+        (pts.reduce((s, p) => s + p.collateralApyPct, 0) / pts.length).toFixed(2)
+      ),
+      borrowApyPct: Number(
+        (pts.reduce((s, p) => s + p.borrowApyPct, 0) / pts.length).toFixed(2)
+      ),
+      event,
+    };
+  });
+
+  // Merge cycle records (pair 1-to-1 when dates match across legs, otherwise interleave chronologically)
+  const sameCycleSchedule = legResults.every(
+    (r) =>
+      r.cycles.length === legResults[0].cycles.length &&
+      r.cycles.every(
+        (c, i) =>
+          c.openDate === legResults[0].cycles[i].openDate &&
+          c.expiryDate === legResults[0].cycles[i].expiryDate
+      )
+  );
+
+  let cycles: CycleRecord[];
+  if (sameCycleSchedule) {
+    cycles = legResults[0].cycles.map((c0, idx) => {
+      const group = legResults.map((r) => r.cycles[idx]);
+      const startEq = group.reduce((s, c) => s + c.startEquityUsd, 0);
+      const endEq = group.reduce((s, c) => s + c.endEquityUsd, 0);
+      const netPnl = group.reduce((s, c) => s + c.netCyclePnlUsd, 0);
+      const activeGroup = group.filter((c) => c.leg !== "SKIPPED");
+      const allSkipped = activeGroup.length === 0;
+      const netPrem = group.reduce((s, c) => s + c.netOptionPremiumUsd, 0);
+      const colYield = group.reduce((s, c) => s + c.collateralYieldUsd, 0);
+      const payoffOrAssign = group.reduce((s, c) => s + c.assignmentOrCapLossUsd, 0);
+
+      const legDetails = group
+        .map((c, li) => `${bundles[li].currency}: ${formatMoney(c.netCyclePnlUsd)}`)
+        .join(" · ");
+
+      return {
+        cycleIndex: idx + 1,
+        openDate: c0.openDate,
+        expiryDate: c0.expiryDate,
+        actualDays: c0.actualDays,
+        dataSource: group.some((c) => c.dataSource === "DERIVE_REAL")
+          ? "DERIVE_REAL"
+          : "CALIBRATED_IV",
+        leg: allSkipped ? "SKIPPED" : activeGroup[0].leg,
+        skipReason: allSkipped ? c0.skipReason : undefined,
+        instrumentName: allSkipped
+          ? "SKIPPED"
+          : group
+              .map((c, li) => (c.leg === "SKIPPED" ? `${bundles[li].currency}:SKIP` : c.instrumentName))
+              .join(" + "),
+        spotOpen: group.reduce((s, c) => s + c.spotOpen, 0) / group.length,
+        spotClose: group.reduce((s, c) => s + c.spotClose, 0) / group.length,
+        strike: c0.strike,
+        callStrike: c0.callStrike,
+        protectivePutStrike: c0.protectivePutStrike,
+        entryIv:
+          activeGroup.length > 0
+            ? activeGroup.reduce((s, c) => s + c.entryIv, 0) / activeGroup.length
+            : c0.entryIv,
+        entryDelta:
+          activeGroup.length > 0
+            ? activeGroup.reduce((s, c) => s + c.entryDelta, 0) / activeGroup.length
+            : 0,
+        contracts: group.reduce((s, c) => s + c.contracts, 0),
+        notionalUsd: group.reduce((s, c) => s + c.notionalUsd, 0),
+        grossPremiumUsd: group.reduce((s, c) => s + c.grossPremiumUsd, 0),
+        protectivePutCostUsd: group.reduce((s, c) => s + c.protectivePutCostUsd, 0),
+        slippageUsd: group.reduce((s, c) => s + c.slippageUsd, 0),
+        exchangeFeeUsd: group.reduce((s, c) => s + c.exchangeFeeUsd, 0),
+        platformHiddenSpreadUsd: group.reduce((s, c) => s + c.platformHiddenSpreadUsd, 0),
+        netOptionPremiumUsd: netPrem,
+        collateralYieldUsd: colYield,
+        borrowInterestUsd: group.reduce((s, c) => s + c.borrowInterestUsd, 0),
+        assignmentOrCapLossUsd: payoffOrAssign,
+        managementFeeUsd: group.reduce((s, c) => s + c.managementFeeUsd, 0),
+        performanceFeeUsd: group.reduce((s, c) => s + c.performanceFeeUsd, 0),
+        totalPlatformRevenueUsd: group.reduce((s, c) => s + c.totalPlatformRevenueUsd, 0),
+        netCyclePnlUsd: netPnl,
+        cycleReturnPct: startEq > 0 ? (netPnl / startEq) * 100 : 0,
+        wasAssigned: group.some((c) => c.wasAssigned),
+        wasEarlyClosed: group.some((c) => c.wasEarlyClosed),
+        earlyCloseReason: group.find((c) => c.earlyCloseReason)?.earlyCloseReason,
+        peakLtvPct: Math.max(...group.map((c) => c.peakLtvPct)),
+        liquidationBreached: group.some((c) => c.liquidationBreached),
+        startEquityUsd: startEq,
+        endEquityUsd: endEq,
+        endCoins: group.reduce((s, c) => s + c.endCoins, 0),
+        hodlEquityUsd: group.reduce((s, c) => s + c.hodlEquityUsd, 0),
+        stableEquityUsd: group.reduce((s, c) => s + c.stableEquityUsd, 0),
+        plainEnglishSummary: allSkipped
+          ? `Skipped all basket legs (${c0.skipReason ?? "filter"}). Collateral yield +${formatMoney(colYield)}; Net PnL ${formatMoney(netPnl)} (${legDetails}).`
+          : `50/50 Basket (${legDetails}) · Option Net ${formatMoney(netPrem)} · Yield +${formatMoney(colYield)} · Payoff/Assign ${formatMoney(payoffOrAssign)} · Total Net ${formatMoney(netPnl)}.`,
+      };
+    });
+  } else {
+    cycles = legResults
+      .flatMap((r, li) =>
+        r.cycles.map((c) => ({
+          ...c,
+          instrumentName: `[${bundles[li].currency}] ${c.instrumentName}`,
+          plainEnglishSummary: `[${bundles[li].currency}] ${c.plainEnglishSummary}`,
+        }))
+      )
+      .sort((a, b) => a.openDate.localeCompare(b.openDate) || a.expiryDate.localeCompare(b.expiryDate))
+      .map((c, idx) => ({ ...c, cycleIndex: idx + 1 }));
+  }
+
+  const startCapital = legResults.reduce((s, r) => s + r.metrics.startCapitalUsd, 0);
+  const startCoins = legResults.reduce((s, r) => s + r.metrics.startCoins, 0);
+  const finalDay = dailySeries[dailySeries.length - 1];
+  const totalDays = Math.max(1, dateDiffDays(dailySeries[0].date, finalDay.date));
+  const years = totalDays / 365;
+
+  const endEquityUsd = finalDay.strategyUsd;
+  const netReturnUsd = endEquityUsd - startCapital;
+  const netReturnPct = (netReturnUsd / startCapital) * 100;
+  const annualizedApyPct =
+    endEquityUsd > 0 && years > 0
+      ? (Math.pow(endEquityUsd / startCapital, 1 / years) - 1) * 100
+      : -100;
+
+  const hodlEndUsd = finalDay.hodlUsd;
+  const hodlReturnPct = ((hodlEndUsd - startCapital) / startCapital) * 100;
+  const hodlAnnualizedPct =
+    hodlEndUsd > 0 && years > 0
+      ? (Math.pow(hodlEndUsd / startCapital, 1 / years) - 1) * 100
+      : -100;
+
+  const stableEndUsd = finalDay.stableUsd;
+  const stableReturnPct = ((stableEndUsd - startCapital) / startCapital) * 100;
+  const endCoins = finalDay.strategyCoins;
+  const coinReturnPct = startCoins > 0 ? ((endCoins - startCoins) / startCoins) * 100 : 0;
+
+  const dailyRets: number[] = [];
+  for (let i = 1; i < dailySeries.length; i++) {
+    const prev = dailySeries[i - 1].strategyUsd;
+    const cur = dailySeries[i].strategyUsd;
+    if (prev > 0) dailyRets.push((cur - prev) / prev);
+  }
+  const meanDaily =
+    dailyRets.length > 0 ? dailyRets.reduce((a, b) => a + b, 0) / dailyRets.length : 0;
+  const rfDaily = 0.042 / 365;
+  const stdDaily =
+    dailyRets.length > 1
+      ? Math.sqrt(
+          dailyRets.reduce((a, b) => a + (b - meanDaily) ** 2, 0) / (dailyRets.length - 1)
+        )
+      : 0;
+  const downRets = dailyRets.filter((r) => r < rfDaily);
+  const downDev =
+    downRets.length > 1
+      ? Math.sqrt(
+          downRets.reduce((a, b) => a + (b - rfDaily) ** 2, 0) / (downRets.length - 1)
+        )
+      : 0;
+
+  const sharpeRatio = stdDaily > 1e-8 ? ((meanDaily - rfDaily) / stdDaily) * Math.sqrt(365) : 0;
+  const sortinoRatio = downDev > 1e-8 ? ((meanDaily - rfDaily) / downDev) * Math.sqrt(365) : 0;
+
+  const activeCycles = cycles.filter((c) => c.leg !== "SKIPPED");
+  const isConvexStrategyGlobal =
+    config.strategy === "degen_lotto" ||
+    config.strategy === "risk_reversal" ||
+    config.strategy === "strangle";
+  const assignedCount = activeCycles.filter((c) => c.wasAssigned).length;
+  const positiveCyclesCount = activeCycles.filter((c) => c.netCyclePnlUsd > 0).length;
+  const winRatePct =
+    activeCycles.length > 0
+      ? isConvexStrategyGlobal
+        ? (positiveCyclesCount / activeCycles.length) * 100
+        : ((activeCycles.length - assignedCount) / activeCycles.length) * 100
+      : 0;
+  const assignmentRatePct =
+    activeCycles.length > 0 ? (assignedCount / activeCycles.length) * 100 : 0;
+
+  const cycleReturns = cycles.map((c) => c.cycleReturnPct);
+  const worstCyclePct = cycleReturns.length > 0 ? Math.min(...cycleReturns) : 0;
+  const bestCyclePct = cycleReturns.length > 0 ? Math.max(...cycleReturns) : 0;
+
+  const grossOptionPremiumsUsd = legResults.reduce(
+    (s, r) => s + r.metrics.grossOptionPremiumsUsd,
+    0
+  );
+  const protectivePutCostUsd = legResults.reduce(
+    (s, r) => s + r.metrics.protectivePutCostUsd,
+    0
+  );
+  const collateralYieldUsd = legResults.reduce((s, r) => s + r.metrics.collateralYieldUsd, 0);
+  const assignmentLossesUsd = legResults.reduce((s, r) => s + r.metrics.assignmentLossesUsd, 0);
+  const borrowInterestUsd = legResults.reduce((s, r) => s + r.metrics.borrowInterestUsd, 0);
+  const slippageAndExchangeFeesUsd = legResults.reduce(
+    (s, r) => s + r.metrics.slippageAndExchangeFeesUsd,
+    0
+  );
+  const platformFeesTotalUsd = legResults.reduce((s, r) => s + r.metrics.platformFeesTotalUsd, 0);
+
+  const avgCapital = (startCapital + endEquityUsd) / 2 || startCapital;
+  const platformYieldOnCapitalAnnualPct =
+    years > 0 ? (platformFeesTotalUsd / avgCapital / years) * 100 : 0;
+  const projectedAnnualPlatformRevUsd =
+    config.targetVaultTvlUsd * (platformYieldOnCapitalAnnualPct / 100);
+  const tvlFor500kArrUsd =
+    platformYieldOnCapitalAnnualPct > 0.01
+      ? 500_000 / (platformYieldOnCapitalAnnualPct / 100)
+      : Infinity;
+  const tvlFor1mArrUsd =
+    platformYieldOnCapitalAnnualPct > 0.01
+      ? 1_000_000 / (platformYieldOnCapitalAnnualPct / 100)
+      : Infinity;
+
+  const combinedLive = combineBasketLiveSnapshot(bundles, config.currency);
+  const relevantLiquidityUsd =
+    (config.strategy === "cash_secured_put" || config.strategy === "risk_reversal") &&
+    config.marginMode === "borrow_usdc"
+      ? Math.min(
+          Math.max(
+            1,
+            combinedLive.usdcPoolAvailableUsd / Math.max(0.1, config.targetLtvPct / 100)
+          ),
+          Math.max(500_000, combinedLive.totalOptionOpenInterestUsd * 2)
+        )
+      : Math.max(500_000, combinedLive.totalOptionOpenInterestUsd);
+
+  const liquidityUtilizationRatioPct =
+    relevantLiquidityUsd > 0 ? (config.targetVaultTvlUsd / relevantLiquidityUsd) * 100 : 999;
+
+  const metrics: BacktestResult["metrics"] = {
+    startDate: dailySeries[0].date,
+    endDate: finalDay.date,
+    totalDays,
+    totalCycles: cycles.length,
+    activeCycles: activeCycles.length,
+    skippedCycles: cycles.length - activeCycles.length,
+    deriveRealCycles: cycles.filter((c) => c.dataSource === "DERIVE_REAL" && c.leg !== "SKIPPED")
+      .length,
+    calibratedIvCycles: cycles.filter(
+      (c) => c.dataSource === "CALIBRATED_IV" && c.leg !== "SKIPPED"
+    ).length,
+
+    startCapitalUsd: startCapital,
+    endEquityUsd,
+    netReturnUsd,
+    netReturnPct,
+    annualizedApyPct: Math.max(-100, Math.min(2000, annualizedApyPct)),
+
+    hodlEndUsd,
+    hodlReturnPct,
+    hodlAnnualizedPct: Math.max(-100, Math.min(2000, hodlAnnualizedPct)),
+    alphaVsHodlPct: netReturnPct - hodlReturnPct,
+
+    stableEndUsd,
+    stableReturnPct,
+    alphaVsStablePct: netReturnPct - stableReturnPct,
+
+    startCoins,
+    endCoins,
+    coinReturnPct,
+
+    winRatePct,
+    assignmentRatePct,
+    maxDrawdownPct,
+    hodlMaxDrawdownPct,
+    sharpeRatio,
+    sortinoRatio,
+    worstCyclePct,
+    bestCyclePct,
+    peakLtvPct: Math.max(...legResults.map((r) => r.metrics.peakLtvPct)),
+    liquidationCount: legResults.reduce((s, r) => s + r.metrics.liquidationCount, 0),
+    negativeCarryDaysPct:
+      legResults.reduce((s, r) => s + r.metrics.negativeCarryDaysPct, 0) / legResults.length,
+
+    grossOptionPremiumsUsd,
+    protectivePutCostUsd,
+    collateralYieldUsd,
+    assignmentLossesUsd,
+    borrowInterestUsd,
+    slippageAndExchangeFeesUsd,
+    platformFeesTotalUsd,
+
+    platformYieldOnCapitalAnnualPct,
+    projectedAnnualPlatformRevUsd,
+    tvlFor500kArrUsd,
+    tvlFor1mArrUsd,
+    liquidityUtilizationRatioPct,
+  };
+
+  const viability = scoreViability(config, metrics, combinedLive);
 
   return {
     config,

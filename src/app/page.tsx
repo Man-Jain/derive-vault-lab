@@ -3,8 +3,12 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Activity, Pin, PinOff, RefreshCw } from "lucide-react";
 import type { DeriveMarketSummary } from "@/lib/data/derive";
-import { runBacktest } from "@/lib/engine/simulator";
-import { runParameterSweep } from "@/lib/engine/sweep";
+import {
+  combineBasketLiveSnapshot,
+  runBacktest,
+  runBasketBacktest,
+} from "@/lib/engine/simulator";
+import { runBasketParameterSweep } from "@/lib/engine/sweep";
 import { makeDefaultConfig } from "@/lib/presets";
 import type {
   BacktestConfig,
@@ -51,20 +55,35 @@ export default function HomePage() {
       .catch(() => {});
   }, []);
 
-  // Load selected currency's full historical bundle (Derive + DVOL + equity spot fallback)
-  async function loadCurrencyBundle(currency: string, forceRefresh = false) {
-    if (!forceRefresh && bundleCache[currency]) return;
+  const targetCurrencies = useMemo(
+    () => (config.currency === "BTC+ETH" ? ["BTC", "ETH"] : [config.currency]),
+    [config.currency]
+  );
+
+  // Load selected currency's (or basket's) full historical bundle(s)
+  async function loadCurrencyBundles(currencies: string[], forceRefresh = false) {
+    const missing = forceRefresh ? currencies : currencies.filter((c) => !bundleCache[c]);
+    if (missing.length === 0) return;
     setLoadingMarket(true);
     setError(null);
     try {
-      const res = await fetch(
-        `/api/history?currency=${encodeURIComponent(currency)}${forceRefresh ? "&refresh=1" : ""}`
+      const fetched = await Promise.all(
+        missing.map(async (curr) => {
+          const res = await fetch(
+            `/api/history?currency=${encodeURIComponent(curr)}${forceRefresh ? "&refresh=1" : ""}`
+          );
+          const data = await res.json();
+          if (!res.ok || data.error) {
+            throw new Error(data.error || `Failed to load ${curr} history`);
+          }
+          return [curr, data as MarketHistoryBundle] as const;
+        })
       );
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        throw new Error(data.error || `Failed to load ${currency} history`);
-      }
-      setBundleCache((prev) => ({ ...prev, [currency]: data as MarketHistoryBundle }));
+      setBundleCache((prev) => {
+        const next = { ...prev };
+        for (const [curr, b] of fetched) next[curr] = b;
+        return next;
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load market data");
     } finally {
@@ -73,9 +92,9 @@ export default function HomePage() {
   }
 
   useEffect(() => {
-    loadCurrencyBundle(config.currency, false);
+    loadCurrencyBundles(targetCurrencies, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.currency]);
+  }, [targetCurrencies]);
 
   // Load selected DefiLlama pool historical daily APY
   useEffect(() => {
@@ -93,7 +112,16 @@ export default function HomePage() {
       .finally(() => setLoadingPool(false));
   }, [config.collateralPoolId, rateCache]);
 
-  const activeBundle = bundleCache[config.currency] ?? null;
+  const activeBundles = useMemo(() => {
+    const list = targetCurrencies.map((c) => bundleCache[c]).filter(Boolean);
+    return list.length === targetCurrencies.length ? list : null;
+  }, [targetCurrencies, bundleCache]);
+
+  const activeLive = useMemo(
+    () => (activeBundles ? combineBasketLiveSnapshot(activeBundles, config.currency) : null),
+    [activeBundles, config.currency]
+  );
+
   const activeCollateralRates =
     config.collateralPoolId === "none" || config.collateralPoolId === "custom"
       ? []
@@ -101,9 +129,12 @@ export default function HomePage() {
 
   // Instant client-side backtest execution (<50ms)
   const { result, simError } = useMemo(() => {
-    if (!activeBundle) return { result: null, simError: null };
+    if (!activeBundles) return { result: null, simError: null };
     try {
-      const res = runBacktest(activeBundle, activeCollateralRates, config);
+      const res =
+        activeBundles.length > 1
+          ? runBasketBacktest(activeBundles, activeCollateralRates, config)
+          : runBacktest(activeBundles[0], activeCollateralRates, config);
       return { result: res, simError: null };
     } catch (e) {
       return {
@@ -111,21 +142,39 @@ export default function HomePage() {
         simError: e instanceof Error ? e.message : "Simulation error",
       };
     }
-  }, [activeBundle, activeCollateralRates, config]);
+  }, [activeBundles, activeCollateralRates, config]);
 
   // Instant 25-cell Tenor x Delta sensitivity sweep
   const sweepCells = useMemo(() => {
-    if (!activeBundle) return [];
-    return runParameterSweep(activeBundle, activeCollateralRates, config);
-  }, [activeBundle, activeCollateralRates, config]);
+    if (!activeBundles) return [];
+    return runBasketParameterSweep(activeBundles, activeCollateralRates, config);
+  }, [activeBundles, activeCollateralRates, config]);
 
   function patchConfig(patch: Partial<BacktestConfig>) {
     setConfig((prev) => ({ ...prev, ...patch }));
   }
 
-  const earliestDate = activeBundle?.spotCandles[0]?.date ?? null;
-  const latestDate =
-    activeBundle?.spotCandles[activeBundle.spotCandles.length - 1]?.date ?? null;
+  const earliestDate = useMemo(() => {
+    if (!activeBundles) return null;
+    const dates = activeBundles
+      .map((b) => b.spotCandles[0]?.date)
+      .filter((d): d is string => Boolean(d))
+      .sort();
+    return dates[dates.length - 1] ?? null;
+  }, [activeBundles]);
+
+  const latestDate = useMemo(() => {
+    if (!activeBundles) return null;
+    const dates = activeBundles
+      .map((b) => b.spotCandles[b.spotCandles.length - 1]?.date)
+      .filter((d): d is string => Boolean(d))
+      .sort();
+    return dates[0] ?? null;
+  }, [activeBundles]);
+
+  const totalLiveTrades = activeBundles
+    ? activeBundles.reduce((s, b) => s + b.deriveTradeWindow.totalTrades, 0)
+    : 0;
 
   return (
     <div className="min-h-screen bg-[#090b10] text-slate-100">
@@ -147,21 +196,33 @@ export default function HomePage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {activeBundle && (
+            {activeBundles && activeLive && (
               <div className="hidden rounded-lg border border-[#1e2536] bg-[#11151e] px-3 py-1.5 text-[11px] text-slate-300 xl:flex xl:items-center xl:gap-3 tabular-nums">
                 <span>
-                  <strong className="text-white">{activeBundle.currency}</strong> $
-                  {activeBundle.live.spotPrice.toLocaleString(undefined, {
-                    maximumFractionDigits: 2,
-                  })}
+                  {activeBundles.length > 1 ? (
+                    activeBundles.map((b, i) => (
+                      <React.Fragment key={b.currency}>
+                        {i > 0 && " · "}
+                        <strong className="text-white">{b.currency}</strong> $
+                        {b.live.spotPrice.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                      </React.Fragment>
+                    ))
+                  ) : (
+                    <>
+                      <strong className="text-white">{activeLive.currency}</strong> $
+                      {activeLive.spotPrice.toLocaleString(undefined, {
+                        maximumFractionDigits: 2,
+                      })}
+                    </>
+                  )}
                 </span>
                 <span className="text-slate-600">|</span>
-                <span>ATM IV {(activeBundle.live.atmIv * 100).toFixed(1)}%</span>
+                <span>ATM IV {(activeLive.atmIv * 100).toFixed(1)}%</span>
                 <span className="text-slate-600">|</span>
                 <span>
                   Derive Real Trades:{" "}
                   <strong className="text-emerald-400">
-                    {activeBundle.deriveTradeWindow.totalTrades.toLocaleString()}
+                    {totalLiveTrades.toLocaleString()}
                   </strong>
                 </span>
               </div>
@@ -182,7 +243,7 @@ export default function HomePage() {
             )}
 
             <button
-              onClick={() => loadCurrencyBundle(config.currency, true)}
+              onClick={() => loadCurrencyBundles(targetCurrencies, true)}
               disabled={loadingMarket}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#28324a] bg-[#141a26] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
             >
@@ -200,7 +261,7 @@ export default function HomePage() {
           onChange={patchConfig}
           markets={markets}
           pools={pools}
-          live={activeBundle?.live}
+          live={activeLive}
           earliestDate={earliestDate}
           latestDate={latestDate}
         />
@@ -212,7 +273,7 @@ export default function HomePage() {
             </div>
           )}
 
-          {loadingMarket && !activeBundle ? (
+          {loadingMarket && !activeBundles ? (
             <div className="flex h-[480px] flex-col items-center justify-center rounded-xl border border-[#1e2536] bg-[#11151e] p-8 text-center">
               <RefreshCw className="h-8 w-8 animate-spin text-indigo-400" />
               <p className="mt-3 text-sm font-semibold text-slate-200">
@@ -224,7 +285,7 @@ export default function HomePage() {
             </div>
           ) : (
             result &&
-            activeBundle && (
+            activeLive && (
               <>
                 {loadingPool && (
                   <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-xs text-indigo-200">
@@ -238,7 +299,7 @@ export default function HomePage() {
                   calibratedIvCycles={result.metrics.calibratedIvCycles}
                 />
 
-                <KpiStrip result={result} baseline={baseline} live={activeBundle.live} />
+                <KpiStrip result={result} baseline={baseline} live={activeLive} />
 
                 <EquityChart result={result} baseline={baseline} />
 

@@ -97,6 +97,9 @@ export function ControlPanel({
             onChange={(e) => onChange({ currency: e.target.value })}
             className="w-full rounded-lg border border-[#253048] bg-[#0b0e16] px-2.5 py-2 text-xs font-medium text-slate-100 focus:border-indigo-500 focus:outline-none"
           >
+            <option value="BTC+ETH">
+              BTC + ETH — 50/50 Split Basket (Diversified Vault)
+            </option>
             {markets.length === 0 ? (
               <>
                 <option value="BTC">BTC</option>
@@ -344,7 +347,7 @@ export function ControlPanel({
             />
             <p className="mt-1 text-[10px] text-slate-500">
               {config.lottoBudgetPct === 0
-                ? "Shield Mode: spends only sUSDe/collateral yield earned each cycle (0% principal risk)."
+                ? "Shield Mode: spends only net collateral yield earned each cycle ($0 principal loss at expiry)."
                 : config.strategy === "strangle"
                 ? `Splits ${config.lottoBudgetPct}%/cycle 50/50 between OTM Calls & OTM Puts (0% liquidation risk).`
                 : `Spends ${config.lottoBudgetPct}%/cycle buying OTM Calls for 10x+ moonshots (0% liquidation risk).`}

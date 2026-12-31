@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { runBacktest } from "../src/lib/engine/simulator";
-import { runParameterSweep } from "../src/lib/engine/sweep";
+import { runBacktest, runBasketBacktest } from "../src/lib/engine/simulator";
+import { runBasketParameterSweep, runParameterSweep } from "../src/lib/engine/sweep";
 import { makeDefaultConfig } from "../src/lib/presets";
 import type { DailyRatePoint, DailySpotCandle, MarketHistoryBundle } from "../src/lib/types";
 
-function makeSyntheticBundle(prices: number[]): MarketHistoryBundle {
+function makeSyntheticBundle(prices: number[], currency = "BTC"): MarketHistoryBundle {
   const startMs = Date.UTC(2026, 0, 1);
   const spotCandles: DailySpotCandle[] = prices.map((p, i) => {
     const date = new Date(startMs + i * 86400 * 1000).toISOString().slice(0, 10);
@@ -32,10 +32,10 @@ function makeSyntheticBundle(prices: number[]): MarketHistoryBundle {
   }));
 
   return {
-    currency: "BTC",
+    currency,
     fetchedAt: Date.now(),
     live: {
-      currency: "BTC",
+      currency,
       riskUniverseId: 1,
       riskUniverseName: "PRIME",
       spotPrice: prices[prices.length - 1],
@@ -263,5 +263,69 @@ describe("Covered Call & Structured Vault Simulator", () => {
     expect(res.metrics.liquidationCount).toBe(0);
     expect(res.metrics.netReturnPct).toBeGreaterThan(10);
     expect(res.cycles[0].leg).toBe("STRANGLE");
+  });
+
+  it("yield-only shield strangle preserves 100% principal at expiry even in flat markets", () => {
+    const flatPrices = Array.from({ length: 65 }, () => 50000);
+    const bundle = makeSyntheticBundle(flatPrices, "BTC");
+    const cfg = {
+      ...makeDefaultConfig(),
+      currency: "BTC",
+      strategy: "strangle" as const,
+      pricingMode: "calibrated_iv" as const,
+      startDate: bundle.spotCandles[0].date,
+      endDate: bundle.spotCandles[bundle.spotCandles.length - 1].date,
+      tenorDays: 30,
+      strikeMode: "otm_pct" as const,
+      otmPct: 16,
+      lottoBudgetPct: 0,
+      collateralPoolId: "custom",
+      customCollateralAprPct: 4.8,
+      managementFeeAnnualPct: 1.0,
+      performanceFeePct: 15,
+      roundStrikes: false,
+    };
+
+    const res = runBacktest(bundle, [], cfg);
+    expect(res.metrics.endEquityUsd).toBeGreaterThanOrEqual(cfg.initialCapitalUsd - 0.01);
+    for (const c of res.cycles) {
+      expect(c.endEquityUsd).toBeGreaterThanOrEqual(cfg.initialCapitalUsd - 0.01);
+    }
+  });
+
+  it("runBasketBacktest runs 50/50 BTC+ETH shield strangle and sweep cleanly", () => {
+    const btcFlat = Array.from({ length: 65 }, () => 50000);
+    const ethBreakout = [
+      ...Array.from({ length: 31 }, () => 2000),
+      ...Array.from({ length: 34 }, (_, i) => 2000 * Math.pow(1.015, i + 1)), // big rally in cycle 2
+    ];
+    const btcBundle = makeSyntheticBundle(btcFlat, "BTC");
+    const ethBundle = makeSyntheticBundle(ethBreakout, "ETH");
+    const cfg = {
+      ...makeDefaultConfig(),
+      currency: "BTC+ETH",
+      strategy: "strangle" as const,
+      pricingMode: "calibrated_iv" as const,
+      startDate: btcBundle.spotCandles[0].date,
+      endDate: btcBundle.spotCandles[btcBundle.spotCandles.length - 1].date,
+      tenorDays: 30,
+      strikeMode: "otm_pct" as const,
+      otmPct: 16,
+      lottoBudgetPct: 0,
+      collateralPoolId: "custom",
+      customCollateralAprPct: 5.0,
+      managementFeeAnnualPct: 0,
+      performanceFeePct: 15,
+      roundStrikes: false,
+    };
+
+    const res = runBasketBacktest([btcBundle, ethBundle], [], cfg);
+    expect(res.metrics.liquidationCount).toBe(0);
+    expect(res.metrics.netReturnPct).toBeGreaterThan(0.5);
+    expect(res.cycles.length).toBeGreaterThanOrEqual(2);
+    expect(res.cycles[0].endEquityUsd).toBeGreaterThanOrEqual(cfg.initialCapitalUsd - 0.01);
+
+    const sweep = runBasketParameterSweep([btcBundle, ethBundle], [], cfg);
+    expect(sweep).toHaveLength(25);
   });
 });
